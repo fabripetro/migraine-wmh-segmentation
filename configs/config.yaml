@@ -1,0 +1,113 @@
+# =============================================================================
+#  Migraine WMH Segmentation - global configuration
+# =============================================================================
+#  Every parameter can be overridden from the CLI of src/train.py and
+#  src/inference.py. Mode-specific parameters live under `modes:` and are
+#  merged on top of the common sections when `--mode debug|full` is selected.
+# =============================================================================
+
+project_name: migraine-wmh-segmentation
+seed: 42
+
+# -----------------------------------------------------------------------------
+# Data discovery & preprocessing
+# -----------------------------------------------------------------------------
+data:
+  data_dir: data/synthetic
+  # Glob (relative to data_dir) used to find the FLAIR volumes.
+  #   synthetic data       -> "**/flair.nii.gz"
+  #   WMH Challenge (2017) -> "**/pre/FLAIR.nii.gz"
+  image_glob: "**/flair.nii.gz"
+  # Label file name, searched in the image folder and then in its parent
+  #   synthetic data -> "label.nii.gz"   |   WMH Challenge -> "wmh.nii.gz"
+  label_name: label.nii.gz
+  # Voxel value that identifies a WMH in the label map. Every other non-zero
+  # value is mapped to background (WMH Challenge uses 2 = "other pathology").
+  wmh_label_value: 1
+  # Fraction of subjects held out for validation (at least 1 subject).
+  val_fraction: 0.34
+  # Target isotropic resolution in mm (applied with MONAI Spacingd).
+  target_spacing: [1.0, 1.0, 1.0]
+  # Canonical anatomical orientation.
+  orientation: RAS
+  num_workers: 2
+  # Fraction of the dataset cached in RAM by MONAI CacheDataset (0 = no cache).
+  cache_rate: 1.0
+
+# -----------------------------------------------------------------------------
+# Augmentation (training only)
+# -----------------------------------------------------------------------------
+augmentation:
+  pos_neg_ratio: [2, 1]        # RandCropByPosNegLabeld -> 2 lesion : 1 background
+  flip_prob: 0.5               # per-axis random flip probability
+  rotate90_prob: 0.2           # random 90-degree rotation in the axial plane
+  rotate_prob: 0.3             # small random 3D rotations
+  rotate_range_deg: 15         # max rotation angle (degrees) on each axis
+  intensity_scale_prob: 0.3
+  intensity_shift_prob: 0.3
+  intensity_factor: 0.1
+
+# -----------------------------------------------------------------------------
+# Network
+# -----------------------------------------------------------------------------
+model:
+  name: unet                   # "unet" | "segresnet"
+  in_channels: 1
+  out_channels: 2              # background + WMH
+  # --- UNet ---
+  channels: [16, 32, 64, 128, 256]
+  strides: [2, 2, 2, 2]
+  num_res_units: 2
+  norm: instance
+  dropout: 0.1
+  # --- SegResNet ---
+  init_filters: 16
+  blocks_down: [1, 2, 2, 4]
+  blocks_up: [1, 1, 1]
+
+# -----------------------------------------------------------------------------
+# Optimisation
+# -----------------------------------------------------------------------------
+training:
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  epochs: 100
+  val_interval: 1              # run validation every N epochs
+  amp: true                    # mixed precision (ignored on CPU)
+  lambda_dice: 1.0             # DiceFocalLoss weights
+  lambda_focal: 1.0
+  include_background: false   # Dice/Focal computed on the lesion channel only (stronger signal for tiny lesions)
+  squared_pred: true
+  output_dir: checkpoints
+
+# -----------------------------------------------------------------------------
+# Inference & post-processing
+# -----------------------------------------------------------------------------
+inference:
+  sw_overlap: 0.5              # sliding-window overlap
+  sw_mode: gaussian            # blending mode for overlapping windows
+  min_lesion_voxels: 3         # connected components smaller than this are removed
+  connectivity: 26             # 3D connectivity used by cc3d (6, 18 or 26)
+  # Indicative (NOT clinically validated) lesion-load strata, in mm^3.
+  lesion_load_thresholds_mm3:
+    low: 1000                  # 0 < volume <  1000 mm^3 -> "Low"
+    moderate: 5000             # 1000 <= volume < 5000   -> "Moderate"; above -> "High"
+
+# -----------------------------------------------------------------------------
+# Execution profiles
+# -----------------------------------------------------------------------------
+modes:
+  # Local GPU with ~4 GB VRAM (e.g. GTX 1050)
+  debug:
+    patch_size: [64, 64, 64]
+    batch_size: 1
+    num_samples: 2             # random patches extracted per volume per iteration
+    sw_batch_size: 1
+    epochs: 50
+  # Google Colab (T4 / L4 / A100)
+  full:
+    patch_size: [96, 96, 96]
+    batch_size: 2
+    num_samples: 4
+    sw_batch_size: 4
+    epochs: 300

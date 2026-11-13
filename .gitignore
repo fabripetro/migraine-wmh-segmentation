@@ -1,0 +1,39 @@
+# Data & model artefacts (never commit patient data!)
+data/
+checkpoints/
+outputs/
+*.nii
+*.nii.gz
+*.pth
+*.pt
+*.ckpt
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Logs / runs
+runs/
+lightning_logs/
+wandb/
+mlruns/
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Streamlit secrets
+.streamlit/secrets.toml

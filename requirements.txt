@@ -1,0 +1,19 @@
+# Core deep learning stack
+torch>=2.2
+monai>=1.3.2
+
+# Medical imaging I/O and processing
+nibabel>=5.2
+numpy>=1.26,<3
+scipy>=1.11
+connected-components-3d>=3.14
+
+# Configuration, logging and utilities
+pyyaml>=6.0
+tqdm>=4.66
+
+# Dashboard & visualization
+streamlit>=1.50
+pandas>=2.0
+plotly>=5.20
+matplotlib>=3.8
