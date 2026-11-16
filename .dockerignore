@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.git/
+.gitignore
+data/
+outputs/
+notebooks/
+checkpoints/*.log
+checkpoints/*.csv
+checkpoints/last_model.pth
+checkpoints/best_model_synthetic.pth
+.pytest_cache/
+.DS_Store

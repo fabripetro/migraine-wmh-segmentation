@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeuroWMH · Neuroradiology WebGL Workstation</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+          colors: {
+            oled: '#09090b',
+            panel: '#111114',
+            surface: '#18181b',
+            hairline: '#27272a',
+            medical: '#06b6d4',
+          }
+        }
+      }
+    };
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script
+    src="https://cdn.jsdelivr.net/npm/@niivue/niivue@0.46.0/dist/niivue.umd.js"
+    onerror="this.onerror=null;this.src='https://unpkg.com/@niivue/niivue@0.46.0/dist/niivue.umd.js';"
+  ></script>
+</head>
+<body class="min-h-screen lg:h-screen lg:overflow-hidden bg-[#09090b] text-zinc-100 antialiased flex flex-col">
+
+  <!-- Slim 48px PACS Topbar -->
+  <header class="h-12 shrink-0 border-b border-[#27272a] bg-[#09090b] px-4 flex items-center justify-between gap-3 z-30">
+    <div class="flex items-center gap-3 min-w-0">
+      <!-- Minimal Reticle Logo -->
+      <div class="h-7 w-7 rounded-md bg-[#111114] border border-[#27272a] flex items-center justify-center text-[#06b6d4] shrink-0">
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="7" />
+          <path stroke-linecap="round" d="M12 2v4m0 12v4M2 12h4m12 0h4" />
+        </svg>
+      </div>
+      <div class="flex items-baseline gap-2 truncate">
+        <span class="text-sm font-semibold tracking-tight text-zinc-100">NeuroWMH</span>
+        <span class="hidden md:inline text-[11px] text-zinc-500 font-mono">T2-FLAIR · 3D MPR</span>
+      </div>
+
+      <!-- Engine Health Pill -->
+      <div id="health-badge" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-[#111114] border border-[#27272a] text-zinc-400">
+        <span id="health-dot" class="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"></span>
+        <span id="health-text">Initializing...</span>
+      </div>
+    </div>
+
+    <!-- Topbar Right: 3 Export Buttons -->
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button
+        id="dl-mask-btn"
+        type="button"
+        disabled
+        class="h-7 px-2.5 rounded-md text-xs font-medium bg-[#111114] hover:bg-[#18181b] border border-[#27272a] text-zinc-200 disabled:opacity-35 disabled:cursor-not-allowed transition inline-flex items-center gap-1.5"
+        title="Download predicted binary mask (.nii.gz)"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-zinc-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V4" />
+        </svg>
+        <span class="hidden sm:inline">Mask</span>
+        <span class="font-mono text-[10px] text-zinc-400">.nii.gz</span>
+      </button>
+
+      <button
+        id="dl-json-btn"
+        type="button"
+        disabled
+        class="h-7 px-2.5 rounded-md text-xs font-medium bg-[#111114] hover:bg-[#18181b] border border-[#27272a] text-zinc-200 disabled:opacity-35 disabled:cursor-not-allowed transition inline-flex items-center gap-1.5"
+        title="Download quantitative biomarkers (.json)"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-zinc-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V4" />
+        </svg>
+        <span class="hidden sm:inline">Biomarkers</span>
+        <span class="font-mono text-[10px] text-zinc-400">.json</span>
+      </button>
+
+      <button
+        id="dl-pdf-btn"
+        type="button"
+        disabled
+        class="h-7 px-2.5 rounded-md text-xs font-medium bg-[#111114] hover:bg-[#18181b] border border-[#06b6d4]/40 text-[#22d3ee] disabled:border-[#27272a] disabled:text-zinc-500 disabled:opacity-35 disabled:cursor-not-allowed transition inline-flex items-center gap-1.5"
+        title="Download clinical quantitative report (.pdf)"
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+        </svg>
+        <span class="hidden sm:inline">Report</span>
+        <span class="font-mono text-[10px]">.pdf</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workstation Grid -->
+  <main class="flex-1 flex flex-col lg:flex-row min-h-0 lg:overflow-hidden">
+
+    <!-- Compact 300px Left Sidebar (2 Blocks, No Unnecessary Scroll) -->
+    <aside class="w-full lg:w-[300px] shrink-0 bg-[#111114] border-b lg:border-b-0 lg:border-r border-[#27272a] p-3.5 flex flex-col justify-between gap-4 lg:overflow-y-auto">
+
+      <!-- Block 1: Input & Parameters -->
+      <section class="space-y-3">
+        <div class="flex items-center justify-between">
+          <h2 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Input &amp; Parameters</h2>
+          <span class="text-[10px] font-mono text-zinc-500">NIfTI-1</span>
+        </div>
+
+        <!-- Compact Dropzone -->
+        <div
+          id="dropzone"
+          tabindex="0"
+          role="button"
+          aria-label="Upload T2-FLAIR NIfTI file"
+          class="border border-dashed border-[#27272a] hover:border-zinc-500 rounded-lg p-3.5 text-center cursor-pointer transition bg-[#09090b]"
+        >
+          <input id="file-input" type="file" accept=".nii,.nii.gz,.gz" class="hidden" />
+          <div class="flex items-center justify-center gap-2 text-zinc-300">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-zinc-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M12 4v11m0-11l-3.5 3.5M12 4l3.5 3.5" />
+            </svg>
+            <span class="text-xs font-medium">Drop <span class="font-mono text-zinc-100">FLAIR.nii.gz</span> or browse</span>
+          </div>
+          <p id="selected-file-label" class="mt-1.5 text-[11px] font-mono text-[#22d3ee] truncate hidden"></p>
+        </div>
+
+        <!-- Inference Sliders -->
+        <div class="space-y-2.5 pt-0.5">
+          <div>
+            <div class="flex items-center justify-between text-xs mb-1">
+              <label for="prob-threshold" class="text-zinc-400">Prob. Threshold</label>
+              <span id="prob-threshold-val" class="font-mono text-[11px] text-zinc-200">0.50</span>
+            </div>
+            <input id="prob-threshold" type="range" min="0.05" max="0.95" step="0.05" value="0.50" class="pacs-slider" />
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between text-xs mb-1">
+              <label for="min-voxels" class="text-zinc-400">Min Lesion Size</label>
+              <span class="font-mono text-[11px] text-zinc-200"><span id="min-voxels-val">3</span> vx</span>
+            </div>
+            <input id="min-voxels" type="range" min="1" max="50" step="1" value="3" class="pacs-slider" />
+          </div>
+        </div>
+
+        <!-- Primary Action CTA (Ice White #fafafa / Dark Text) -->
+        <button
+          id="analyze-btn"
+          type="button"
+          disabled
+          class="w-full h-9 px-3 rounded-md font-semibold text-xs text-[#09090b] bg-[#fafafa] hover:bg-zinc-200 disabled:bg-[#18181b] disabled:text-zinc-600 disabled:border disabled:border-[#27272a] disabled:cursor-not-allowed transition flex items-center justify-center gap-2"
+        >
+          <span id="analyze-btn-text">Run Segmentation</span>
+        </button>
+
+        <!-- Compact Job Status -->
+        <div id="job-status-box" class="hidden rounded-md bg-[#09090b] border border-[#27272a] px-2.5 py-2 text-[11px] space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span id="job-id-label" class="font-mono text-zinc-500">Job —</span>
+            <div class="flex items-center gap-2">
+              <span id="job-timer" class="font-mono text-zinc-400">0.0s</span>
+              <span id="job-status-pill" class="px-1.5 py-0.5 rounded font-mono uppercase text-[10px] bg-[#18181b] text-zinc-300">queued</span>
+            </div>
+          </div>
+          <p id="job-error-msg" class="text-rose-400 text-[11px] leading-snug hidden"></p>
+        </div>
+      </section>
+
+      <!-- Block 2: Viewer Controls -->
+      <section class="space-y-3 pt-3 border-t border-[#27272a]">
+        <div class="flex items-center justify-between">
+          <h2 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Viewer Controls</h2>
+          <span class="text-[10px] font-mono text-zinc-500">WebGL2</span>
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between text-xs mb-1">
+            <label for="mask-opacity" class="text-zinc-400">Mask Opacity</label>
+            <span id="mask-opacity-val" class="font-mono text-[11px] text-zinc-200">0.65</span>
+          </div>
+          <input id="mask-opacity" type="range" min="0.00" max="1.00" step="0.05" value="0.65" class="pacs-slider" />
+        </div>
+
+        <div class="grid grid-cols-2 gap-1.5">
+          <button id="toggle-overlay-btn" type="button" class="toggle-btn-active h-7 px-2 rounded-md text-[11px] font-medium bg-[#18181b] border border-[#27272a] text-zinc-300 transition">
+            Overlay: On
+          </button>
+          <button id="toggle-crosshair-btn" type="button" class="toggle-btn-active h-7 px-2 rounded-md text-[11px] font-medium bg-[#18181b] border border-[#27272a] text-zinc-300 transition">
+            Crosshair: On
+          </button>
+        </div>
+
+        <div>
+          <span class="block text-[11px] text-zinc-500 mb-1.5">Viewport Layout</span>
+          <div class="grid grid-cols-3 gap-1.5 text-[11px]">
+            <button data-slice="multiplanar" class="slice-mode-btn view-btn-active h-7 px-2 rounded-md border border-[#27272a] bg-[#18181b] text-zinc-300 transition">MPR + 3D</button>
+            <button data-slice="axial" class="slice-mode-btn h-7 px-2 rounded-md border border-[#27272a] bg-[#18181b] text-zinc-300 transition">Axial</button>
+            <button data-slice="coronal" class="slice-mode-btn h-7 px-2 rounded-md border border-[#27272a] bg-[#18181b] text-zinc-300 transition">Coronal</button>
+            <button data-slice="sagittal" class="slice-mode-btn h-7 px-2 rounded-md border border-[#27272a] bg-[#18181b] text-zinc-300 transition">Sagittal</button>
+            <button data-slice="render" class="slice-mode-btn col-span-2 h-7 px-2 rounded-md border border-[#27272a] bg-[#18181b] text-zinc-300 transition">3D Volume</button>
+          </div>
+        </div>
+
+        <p class="text-[10px] text-zinc-500 leading-relaxed pt-1">
+          Research prototype only · not for clinical diagnosis.
+        </p>
+      </section>
+
+    </aside>
+
+    <!-- Main Diagnostic Area -->
+    <section class="flex-1 flex flex-col min-w-0 min-h-0 bg-[#09090b] p-3.5 gap-3 lg:overflow-hidden">
+
+      <!-- Backend Validation / Runtime Error Alert Banner -->
+      <div id="error-alert" role="alert" class="hidden shrink-0 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-200">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-rose-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+          </svg>
+          <span id="error-alert-text" class="truncate font-medium"></span>
+        </div>
+        <button id="error-alert-close" type="button" class="text-rose-300 hover:text-white text-[11px] font-mono shrink-0">Dismiss</button>
+      </div>
+
+      <!-- Compact 4-Card KPI Bar -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 shrink-0">
+        <div class="bg-[#111114] border border-[#27272a] rounded-lg px-3.5 py-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] text-zinc-400">Total WMH Load</span>
+            <span id="metric-vol-ml" class="text-[11px] font-mono text-zinc-500">— mL</span>
+          </div>
+          <div id="metric-vol-mm3" class="text-lg font-semibold font-mono text-zinc-100 mt-0.5">— mm³</div>
+        </div>
+
+        <div class="bg-[#111114] border border-[#27272a] rounded-lg px-3.5 py-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] text-zinc-400">Lesion Count</span>
+            <span id="metric-time" class="text-[11px] font-mono text-zinc-500">—</span>
+          </div>
+          <div class="flex items-baseline justify-between mt-0.5 gap-2">
+            <span id="metric-count" class="text-lg font-semibold font-mono text-zinc-100">—</span>
+            <span id="metric-spacing" class="text-[10px] font-mono text-zinc-500 truncate">—</span>
+          </div>
+        </div>
+
+        <div class="bg-[#111114] border border-[#27272a] rounded-lg px-3.5 py-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] text-zinc-400">Largest Lesion</span>
+            <span id="metric-mean-vol" class="text-[11px] font-mono text-zinc-500">Mean: —</span>
+          </div>
+          <div id="metric-max-vol" class="text-lg font-semibold font-mono text-zinc-100 mt-0.5">— mm³</div>
+        </div>
+
+        <div class="bg-[#111114] border border-[#27272a] rounded-lg px-3.5 py-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] text-zinc-400">Burden Level*</span>
+            <span class="text-[10px] font-mono text-zinc-500">Indicative</span>
+          </div>
+          <div class="mt-1">
+            <span id="metric-burden" class="inline-flex items-center px-2 py-0.5 rounded text-xs font-mono font-semibold bg-[#18181b] border border-[#27272a] text-zinc-400">—</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dominant WebGL Viewport (>= 65% height) -->
+      <div class="flex-1 min-h-[400px] lg:min-h-[65%] flex flex-col bg-[#111114] border border-[#27272a] rounded-lg overflow-hidden">
+        <div class="h-8 shrink-0 px-3 border-b border-[#27272a] flex items-center justify-between text-[11px]">
+          <div class="flex items-center gap-2 text-zinc-400">
+            <span class="h-1.5 w-1.5 rounded-full bg-[#06b6d4]"></span>
+            <span class="font-medium text-zinc-300">MPR Viewer</span>
+            <span class="hidden sm:inline text-zinc-600">·</span>
+            <span class="hidden sm:inline text-zinc-500">Scroll: slice · Drag: crosshair · Right-drag: W/L</span>
+          </div>
+          <div id="crosshair-readout" class="font-mono text-zinc-300 text-[11px]">
+            RAS: (—, —, —) mm
+          </div>
+        </div>
+
+        <div class="viewer-stage">
+          <!-- Hidden until a real scan is loaded so NiiVue's internal default text never overlaps -->
+          <canvas id="gl" class="hidden"></canvas>
+
+          <!-- Minimal Centered Empty State -->
+          <div id="viewer-placeholder" class="absolute inset-0 flex flex-col items-center justify-center text-center p-6 bg-[#09090b]">
+            <div class="w-11 h-11 rounded-xl bg-[#111114] border border-[#27272a] flex items-center justify-center text-zinc-400 mb-3">
+              <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M21 7.5l-9-5.25L3 7.5m18 0l-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9" />
+              </svg>
+            </div>
+            <p class="text-sm font-medium text-zinc-200">No T2-FLAIR scan loaded</p>
+            <p class="text-xs text-zinc-500 mt-1 max-w-sm">
+              Load a 3D NIfTI volume (<span class="font-mono text-zinc-400">.nii / .nii.gz</span>) to run automated WMH segmentation and inspect orthogonal slices.
+            </p>
+            <button
+              id="empty-upload-btn"
+              type="button"
+              class="mt-4 h-8 px-3.5 rounded-md text-xs font-semibold bg-[#fafafa] hover:bg-zinc-200 text-[#09090b] transition inline-flex items-center gap-2"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M12 4v11m0-11l-3.5 3.5M12 4l3.5 3.5" />
+              </svg>
+              <span>Load FLAIR.nii.gz</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Lesion Inventory Table -->
+      <div class="shrink-0 bg-[#111114] border border-[#27272a] rounded-lg overflow-hidden">
+        <button
+          id="inventory-toggle-btn"
+          type="button"
+          aria-expanded="false"
+          class="w-full h-9 px-3.5 flex items-center justify-between text-left hover:bg-[#18181b]/70 transition"
+        >
+          <div class="flex items-center gap-2.5">
+            <span class="text-xs font-semibold text-zinc-200">Lesion Inventory</span>
+            <span id="inventory-subtitle" class="text-[11px] font-mono text-zinc-500">Awaiting analysis</span>
+          </div>
+          <svg id="inventory-chevron" xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-zinc-400 transition-transform duration-150" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+          </svg>
+        </button>
+
+        <div id="inventory-panel-body" class="hidden border-t border-[#27272a] max-h-44 overflow-y-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-[#09090b] text-zinc-500 uppercase tracking-wider text-[10px] sticky top-0 z-10 border-b border-[#27272a]">
+              <tr>
+                <th class="px-3.5 py-2 font-medium">ID</th>
+                <th class="px-3.5 py-2 font-medium">Voxels</th>
+                <th class="px-3.5 py-2 font-medium">Volume (mm³)</th>
+                <th class="px-3.5 py-2 font-medium">Share</th>
+                <th class="px-3.5 py-2 font-medium">Centroid RAS (mm)</th>
+                <th class="px-3.5 py-2 font-medium text-right">Focus</th>
+              </tr>
+            </thead>
+            <tbody id="lesion-table-body" class="divide-y divide-[#27272a]/70">
+              <tr>
+                <td colspan="6" class="px-3.5 py-5 text-center text-zinc-500 text-xs">
+                  No segmentation results loaded yet.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </section>
+
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+services:
+  wmh-app:
+    build: .
+    container_name: migraine-wmh-web
+    ports:
+      - "8000:8000"
+    environment:
+      - WMH_CHECKPOINT_PATH=/app/checkpoints/best_model.pth
+      - WMH_DEVICE=auto
+      - WMH_JOBS_DIR=/tmp/wmh_jobs
+      - MPLCONFIGDIR=/tmp/matplotlib
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+      - wmh_jobs:/tmp/wmh_jobs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 25s
+    restart: unless-stopped
+
+volumes:
+  wmh_jobs:
