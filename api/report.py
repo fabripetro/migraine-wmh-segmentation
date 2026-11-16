@@ -1,4 +1,4 @@
-"""Clinical-quantitative PDF report generator with 3-plane orthogonal MRI figures."""
+"""Clinical-quantitative PDF report generator with 3-plane orthogonal MRI figures and FAIR provenance."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ def render_orthogonal_figure(
         ("Sagittal (L → R)", img_c[cx, :, :].T, mask_c[cx, :, :].T, zooms[2] / max(zooms[1], 1e-3), (cy, cz), f"x={cx}"),
     ]
 
-    fig, axes = plt.subplots(1, 3, figsize=(11.5, 4.0), dpi=200, facecolor="#0b1120")
+    fig, axes = plt.subplots(1, 3, figsize=(11.5, 4.0), dpi=200, facecolor="#09090b")
     for ax, (title, img2d, msk2d, aspect, cross, coord_lbl) in zip(axes, planes):
         ax.set_facecolor("#000000")
         ax.imshow(
@@ -113,18 +113,18 @@ def render_orthogonal_figure(
             aspect=aspect,
             interpolation="nearest",
         )
-        ax.axvline(cross[0], color="#38bdf8", linestyle="--", linewidth=0.65, alpha=0.55)
-        ax.axhline(cross[1], color="#38bdf8", linestyle="--", linewidth=0.65, alpha=0.55)
-        ax.set_title(f"{title}  [{coord_lbl}]", color="#f8fafc", fontsize=10, fontweight="bold", pad=6)
+        ax.axvline(cross[0], color="#06b6d4", linestyle="--", linewidth=0.65, alpha=0.6)
+        ax.axhline(cross[1], color="#06b6d4", linestyle="--", linewidth=0.65, alpha=0.6)
+        ax.set_title(f"{title}  [{coord_lbl}]", color="#f4f4f5", fontsize=10, fontweight="bold", pad=6)
         ax.set_xticks([])
         ax.set_yticks([])
         for spine in ax.spines.values():
-            spine.set_edgecolor("#334155")
+            spine.set_edgecolor("#27272a")
             spine.set_linewidth(0.8)
 
     fig.suptitle(
-        "Multiplanar T2-FLAIR + Predicted WMH Overlay (RAS+ Convention · Red = WMH)",
-        color="#cbd5e1",
+        "Multiplanar T2-FLAIR + Approved WMH Overlay (RAS+ Convention · Red = WMH)",
+        color="#d4d4d8",
         fontsize=10.5,
         fontweight="bold",
         y=0.98,
@@ -146,53 +146,67 @@ def generate_pdf_report(
     output_pdf_path: str | Path,
     params: dict[str, Any] | None = None,
 ) -> Path:
-    """Create a quantitative neuroimaging PDF report with orthogonal views and tables."""
+    """Create a quantitative neuroimaging PDF report with compartmentalization, views, and FAIR provenance."""
     out_path = Path(output_pdf_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     params = params or {}
 
     summary = result["summary"]
-    lesions = result.get("lesions", [])
+    all_lesions = result.get("lesions", [])
+    active_lesions = [item for item in all_lesions if item.get("approved", True)]
+    excluded_count = len(all_lesions) - len(active_lesions)
+    provenance = result.get("provenance") or {}
     timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Heading1"],
-        fontSize=17,
-        leading=21,
-        textColor=colors.HexColor("#0f172a"),
+        fontSize=16.5,
+        leading=20,
+        textColor=colors.HexColor("#09090b"),
         spaceAfter=4,
     )
     subtitle_style = ParagraphStyle(
         "ReportSubtitle",
         parent=styles["Normal"],
-        fontSize=9.5,
-        leading=13,
-        textColor=colors.HexColor("#475569"),
-        spaceAfter=10,
+        fontSize=9,
+        leading=12.5,
+        textColor=colors.HexColor("#52525b"),
+        spaceAfter=9,
     )
     section_style = ParagraphStyle(
         "SectionHeader",
         parent=styles["Heading2"],
-        fontSize=12,
-        leading=15,
-        textColor=colors.HexColor("#0f172a"),
-        spaceBefore=10,
-        spaceAfter=6,
+        fontSize=11.5,
+        leading=14,
+        textColor=colors.HexColor("#09090b"),
+        spaceBefore=9,
+        spaceAfter=5,
     )
     body_style = ParagraphStyle(
         "BodyTextSmall",
         parent=styles["Normal"],
-        fontSize=8.5,
-        leading=12,
-        textColor=colors.HexColor("#334155"),
+        fontSize=8.2,
+        leading=11.5,
+        textColor=colors.HexColor("#3f3f46"),
+    )
+    provenance_style = ParagraphStyle(
+        "ProvenanceBox",
+        parent=styles["Normal"],
+        fontSize=7.6,
+        leading=10.5,
+        textColor=colors.HexColor("#27272a"),
+        backColor=colors.HexColor("#f4f4f5"),
+        borderColor=colors.HexColor("#d4d4d8"),
+        borderWidth=0.6,
+        borderPadding=6,
     )
     disclaimer_style = ParagraphStyle(
         "Disclaimer",
         parent=styles["Normal"],
-        fontSize=8,
-        leading=11,
+        fontSize=7.8,
+        leading=10.5,
         textColor=colors.HexColor("#7f1d1d"),
         backColor=colors.HexColor("#fef2f2"),
         borderColor=colors.HexColor("#fecaca"),
@@ -203,21 +217,21 @@ def generate_pdf_report(
     doc = SimpleDocTemplate(
         str(out_path),
         pagesize=A4,
-        leftMargin=15 * mm,
-        rightMargin=15 * mm,
-        topMargin=14 * mm,
-        bottomMargin=14 * mm,
-        title=f"WMH Quantitative Report - {job_id[:8]}",
-        author="Migraine WMH Segmentation Pipeline",
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=13 * mm,
+        bottomMargin=13 * mm,
+        title=f"NeuroWMH Quantitative Report - {job_id[:8]}",
+        author="NeuroWMH Research Pipeline",
     )
-    content_width = A4[0] - 30 * mm
+    content_width = A4[0] - 28 * mm
 
     story: list[Any] = []
-    story.append(Paragraph("Migraine WMH Quantitative Neuroimaging Report", title_style))
+    story.append(Paragraph("NeuroWMH Quantitative Neuroradiology Report", title_style))
     story.append(
         Paragraph(
-            f"Automated 3D T2-FLAIR White Matter Hyperintensity Segmentation &amp; Volumetry · "
-            f"Job ID: <b>{job_id[:12]}</b> · Generated: {timestamp_utc}",
+            f"3D T2-FLAIR White Matter Hyperintensity Volumetry &amp; Anatomical Compartmentalization · "
+            f"Job: <b>{job_id[:12]}</b> · Generated: {timestamp_utc}",
             subtitle_style,
         )
     )
@@ -225,50 +239,52 @@ def generate_pdf_report(
     # ---- Metadata Bar -------------------------------------------------------
     spacing_str = " × ".join(f"{v:.2f}" for v in summary["voxel_spacing_mm"]) + " mm"
     orig_name = str(params.get("filename") or Path(input_path).name)
-    prob_thr = params.get("prob_threshold", 0.5)
-    min_vox = params.get("min_lesion_voxels", 3)
+    prob_thr = provenance.get("prob_threshold", params.get("prob_threshold", 0.5))
+    min_vox = provenance.get("min_lesion_voxels", params.get("min_lesion_voxels", 3))
+    strip_flag = summary.get("skull_strip", params.get("skull_strip", False))
+    strip_method = summary.get("skull_strip_method", "morphological")
 
     meta_rows = [
         ["Input Volume", orig_name, "Voxel Spacing", spacing_str],
-        ["Prob. Threshold", f"{float(prob_thr):.2f}", "Min Lesion Cluster", f"{int(min_vox)} voxels"],
-        ["Inference Runtime", f"{summary['inference_time_sec']:.3f} s", "Coordinate Space", "RAS+ (Physical mm)"],
+        ["Prob. Threshold", f"{float(prob_thr):.2f}", "Min Lesion Size", f"{int(min_vox)} voxels"],
+        ["Skull-Stripping", f"{'HD-BET' if strip_flag else 'Disabled'} ({strip_method})", "Runtime", f"{summary['inference_time_sec']:.3f} s"],
     ]
     meta_table = Table(
         meta_rows,
-        colWidths=[content_width * 0.20, content_width * 0.30, content_width * 0.22, content_width * 0.28],
+        colWidths=[content_width * 0.19, content_width * 0.31, content_width * 0.21, content_width * 0.29],
     )
     meta_table.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f1f5f9")),
-                ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#f1f5f9")),
-                ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#0f172a")),
+                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f4f4f5")),
+                ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#f4f4f5")),
+                ("TEXTCOLOR", (0, 0), (-1, -1), colors.HexColor("#18181b")),
                 ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
                 ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.2),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d4d4d8")),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
             ]
         )
     )
     story.append(meta_table)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 6))
 
-    # ---- Summary Biomarkers Table ------------------------------------------
-    story.append(Paragraph("1. Quantitative Biomarker Summary", section_style))
+    # ---- Summary Biomarkers & Anatomical Distribution -----------------------
+    story.append(Paragraph("1. Quantitative &amp; Anatomical Biomarker Summary", section_style))
     burden = str(summary["burden_level"])
-    burden_color = _BURDEN_HEX.get(burden, colors.HexColor("#475569"))
+    burden_color = _BURDEN_HEX.get(burden, colors.HexColor("#52525b"))
 
     summary_rows = [
-        ["Lesion Count", "Total WMH Load (mm³)", "Total Load (mL)", "Mean Volume (mm³)", "Largest Lesion (mm³)", "Burden Level*"],
+        ["Lesion Count", "Total WMH (mm³ / mL)", "Brain Vol (mL)", "Normalized WMH (%)", "Largest (mm³)", "Burden Level*"],
         [
             str(summary["lesion_count"]),
-            f"{summary['total_volume_mm3']:.2f}",
-            f"{summary['total_volume_ml']:.4f}",
-            f"{summary['mean_volume_mm3']:.2f}",
-            f"{summary['largest_lesion_mm3']:.2f}",
+            f"{summary['total_volume_mm3']:.1f} / {summary['total_volume_ml']:.3f}",
+            f"{summary.get('brain_volume_ml', 0.0):.1f}",
+            f"{summary.get('normalized_wmh_pct', 0.0):.4f}%",
+            f"{summary['largest_lesion_mm3']:.1f}",
             burden,
         ],
     ]
@@ -276,25 +292,57 @@ def generate_pdf_report(
     summary_table.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#111114")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, 0), 8.5),
-                ("BACKGROUND", (0, 1), (4, 1), colors.HexColor("#f8fafc")),
+                ("FONTSIZE", (0, 0), (-1, 0), 8.0),
+                ("BACKGROUND", (0, 1), (4, 1), colors.HexColor("#fafafa")),
                 ("BACKGROUND", (5, 1), (5, 1), burden_color),
                 ("TEXTCOLOR", (5, 1), (5, 1), colors.white),
                 ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 1), (-1, 1), 10),
+                ("FONTSIZE", (0, 1), (-1, 1), 9.2),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d4d4d8")),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ]
         )
     )
     story.append(summary_table)
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 5))
+
+    anat_rows = [
+        ["Periventricular (PWMH)", "Deep (DWMH)", "Left Hemisphere", "Right Hemisphere", "Asymmetry Index"],
+        [
+            f"{summary.get('pwmh_ml', 0.0):.4f} mL",
+            f"{summary.get('dwmh_ml', 0.0):.4f} mL",
+            f"{summary.get('left_wmh_ml', 0.0):.4f} mL",
+            f"{summary.get('right_wmh_ml', 0.0):.4f} mL",
+            f"{summary.get('asymmetry_index', 0.0):+.4f}",
+        ],
+    ]
+    anat_table = Table(anat_rows, colWidths=[content_width / 5.0] * 5)
+    anat_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#27272a")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 0), (-1, 0), 8.0),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#f4f4f5")),
+                ("FONTNAME", (0, 1), (-1, 1), "Helvetica-Bold"),
+                ("FONTSIZE", (0, 1), (-1, 1), 8.8),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d4d4d8")),
+                ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
+            ]
+        )
+    )
+    story.append(anat_table)
+    story.append(Spacer(1, 7))
 
     # ---- Orthogonal Multiplanar Visualization -------------------------------
     story.append(Paragraph("2. Multiplanar Lesion Overlay (Axial · Coronal · Sagittal)", section_style))
@@ -302,27 +350,30 @@ def generate_pdf_report(
     img_width = content_width
     img_height = img_width * (4.0 / 11.5)
     story.append(RLImage(png_buf, width=img_width, height=img_height))
-    story.append(Spacer(1, 4))
+    story.append(Spacer(1, 3))
+    qc_note = f" ({excluded_count} lesion(s) excluded via Human-in-the-Loop QC)" if excluded_count else ""
     story.append(
         Paragraph(
-            "Slices are centered on the largest detected WMH component (or volume center if no lesions are detected) "
-            "and displayed in neurological RAS+ orientation with 26-connectivity post-processing.",
+            f"Slices centered on the largest approved WMH component in RAS+ orientation{qc_note}. "
+            "PWMH defined as ≤ 10 mm from lateral ventricles; DWMH > 10 mm.",
             body_style,
         )
     )
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 6))
 
     # ---- Lesion Inventory Table --------------------------------------------
-    story.append(Paragraph("3. Individual Lesion Inventory (Sorted by Volume)", section_style))
+    story.append(Paragraph("3. Individual Lesion Inventory (Approved Lesions)", section_style))
     total_vol = max(float(summary["total_volume_mm3"]), 1e-9)
-    lesion_rows = [["Lesion ID", "Voxels", "Volume (mm³)", "Load Share (%)", "Centroid RAS (x, y, z mm)"]]
-    if lesions:
-        for item in lesions:
+    lesion_rows = [["ID", "Location", "Hemisphere", "Voxels", "Volume (mm³)", "Share (%)", "Centroid RAS (x, y, z mm)"]]
+    if active_lesions:
+        for item in active_lesions:
             share = (float(item["volume_mm3"]) / total_vol) * 100.0 if summary["total_volume_mm3"] > 0 else 0.0
             cx, cy, cz = item["centroid_mm"]
             lesion_rows.append(
                 [
                     f"#{item['id']}",
+                    str(item.get("location", "DWMH")),
+                    str(item.get("hemisphere", "Midline")),
                     str(item["voxels"]),
                     f"{item['volume_mm3']:.2f}",
                     f"{share:.1f}%",
@@ -330,46 +381,61 @@ def generate_pdf_report(
                 ]
             )
     else:
-        lesion_rows.append(["—", "0", "0.00", "0.0%", "No WMH lesions detected above threshold"])
+        lesion_rows.append(["—", "—", "—", "0", "0.00", "0.0%", "No approved WMH lesions"])
 
     lesion_table = Table(
         lesion_rows,
         colWidths=[
+            content_width * 0.08,
+            content_width * 0.12,
             content_width * 0.14,
-            content_width * 0.14,
-            content_width * 0.18,
-            content_width * 0.18,
-            content_width * 0.36,
+            content_width * 0.10,
+            content_width * 0.15,
+            content_width * 0.11,
+            content_width * 0.30,
         ],
         repeatRows=1,
     )
     lesion_table.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#18181b")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 8.2),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
-                ("ALIGN", (0, 0), (3, -1), "CENTER"),
-                ("ALIGN", (4, 0), (4, -1), "CENTER"),
+                ("FONTSIZE", (0, 0), (-1, -1), 7.9),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f5")]),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d4d4d8")),
+                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
             ]
         )
     )
     story.append(lesion_table)
-    story.append(Spacer(1, 12))
+    story.append(Spacer(1, 9))
 
-    # ---- Medical Disclaimer ------------------------------------------------
+    # ---- FAIR Provenance Footer & Disclaimer -------------------------------
+    ckpt_sha = str(provenance.get("checkpoint_sha256", "unknown"))
+    qc_flag = bool(provenance.get("qc_filtered", False))
     story.append(
         Paragraph(
-            "<b>*Clinical &amp; Research Disclaimer:</b> Indicative burden thresholds "
-            "(Low &lt; 1,000 mm³, Moderate 1,000–5,000 mm³, High ≥ 5,000 mm³) are non-validated research strata "
-            "and do not replace the Fazekas scale or radiological diagnosis. This software is a research prototype, "
-            "NOT a certified medical device (no CE/FDA clearance), and must not be used for standalone clinical decision-making.",
+            f"<b>FAIR Reproducibility &amp; Provenance:</b> "
+            f"Checkpoint={provenance.get('checkpoint_path', 'best_model.pth')} | "
+            f"SHA-256=<font name='Courier'>{ckpt_sha}</font> | "
+            f"Model={provenance.get('model_architecture', 'unet')} | "
+            f"prob_threshold={float(prob_thr):.2f} | min_lesion_voxels={int(min_vox)} | "
+            f"voxel_spacing_mm={summary['voxel_spacing_mm']} | skull_strip={bool(strip_flag)} ({strip_method}) | "
+            f"qc_filtered={qc_flag}",
+            provenance_style,
+        )
+    )
+    story.append(Spacer(1, 5))
+    story.append(
+        Paragraph(
+            "<b>*Research Disclaimer:</b> Indicative burden thresholds (Low &lt; 1,000 mm³, Moderate 1,000–5,000 mm³, "
+            "High ≥ 5,000 mm³) are non-validated research strata and do not replace the Fazekas scale. "
+            "This software is a research prototype, NOT a certified medical device, and must not be used for standalone diagnosis.",
             disclaimer_style,
         )
     )

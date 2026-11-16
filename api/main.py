@@ -1,18 +1,22 @@
-"""FastAPI backend serving the WebGL frontend, REST inference API, and PDF reports."""
+"""FastAPI backend serving the WebGL frontend, REST inference API, QC filter, cohort batch & PDF reports."""
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,10 +28,13 @@ if str(ROOT) not in sys.path:
 from api.report import generate_pdf_report  # noqa: E402
 from api.schemas import (  # noqa: E402
     AnalyzeQueueResponse,
+    BatchItemStatus,
+    BatchStatusResponse,
+    FilterLesionsRequest,
     HealthResponse,
     JobStatusResponse,
 )
-from src.inference_engine import WMHInferenceEngine  # noqa: E402
+from src.inference_engine import WMHInferenceEngine, recompute_filtered_result  # noqa: E402
 
 logger = logging.getLogger("wmh.api")
 
@@ -36,6 +43,8 @@ FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
 
 JOBS_ROOT = Path(os.environ.get("WMH_JOBS_DIR", "/tmp/wmh_jobs"))
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
+BATCHES_ROOT = JOBS_ROOT / "batches"
+BATCHES_ROOT.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_CHECKPOINT = os.environ.get("WMH_CHECKPOINT_PATH", "checkpoints/best_model.pth")
 DEFAULT_DEVICE = os.environ.get("WMH_DEVICE", "auto")
@@ -46,6 +55,7 @@ _ENGINE_ERROR: str | None = None
 
 _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_BATCHES: dict[str, dict[str, Any]] = {}
 
 
 def get_engine() -> WMHInferenceEngine | None:
@@ -63,9 +73,10 @@ def get_engine() -> WMHInferenceEngine | None:
             )
             _ENGINE_ERROR = None
             logger.info(
-                "Loaded WMHInferenceEngine on device=%s from %s",
+                "Loaded WMHInferenceEngine on device=%s from %s (sha256=%s)",
                 _ENGINE.device,
                 _ENGINE.checkpoint_path,
+                _ENGINE.checkpoint_sha256[:12],
             )
         except Exception as exc:
             _ENGINE_ERROR = str(exc)
@@ -97,29 +108,80 @@ def _load_job_state(job_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _save_batch_state(batch_id: str, state: dict[str, Any]) -> None:
+    with _JOBS_LOCK:
+        _BATCHES[batch_id] = state
+    batch_file = BATCHES_ROOT / f"{batch_id}.json"
+    batch_file.parent.mkdir(parents=True, exist_ok=True)
+    batch_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
+    with _JOBS_LOCK:
+        if batch_id in _BATCHES:
+            return _BATCHES[batch_id]
+    batch_file = BATCHES_ROOT / f"{batch_id}.json"
+    if batch_file.exists():
+        state = json.loads(batch_file.read_text(encoding="utf-8"))
+        with _JOBS_LOCK:
+            _BATCHES[batch_id] = state
+        return state
+    return None
+
+
+def extract_subject_id(rel_path: str) -> str:
+    """Extract a clean BIDS subject ID (e.g. 'sub-01') or fallback stem from a path."""
+    norm = rel_path.replace("\\", "/").strip("/")
+    match = re.search(r"(sub-[A-Za-z0-9]+)", norm)
+    if match:
+        return match.group(1)
+
+    p = Path(norm)
+    parent = p.parent.name
+    if parent and parent not in (".", "/", "anat", "pre", "flair"):
+        return parent
+
+    name = p.name
+    for suffix in (".nii.gz", ".nii"):
+        if name.lower().endswith(suffix):
+            return name[: -len(suffix)]
+    return p.stem
+
+
 def _run_analysis_job(
     job_id: str,
     input_path: Path,
     mask_path: Path,
+    labels_path: Path,
     pdf_path: Path,
     prob_threshold: float,
     min_lesion_voxels: int,
+    skull_strip: bool,
     original_filename: str,
 ) -> None:
     """Execute 3D inference and generate the PDF clinical-quantitative report."""
-    _save_job_state(
-        job_id,
-        {
-            "job_id": job_id,
-            "status": "processing",
-            "error": None,
-            "result": None,
-            "input_path": str(input_path),
-            "mask_path": str(mask_path),
-            "pdf_path": str(pdf_path),
-            "original_filename": original_filename,
-        },
-    )
+    job_dir = input_path.parent
+    base_result_path = job_dir / "base_result.json"
+    brain_mask_path = job_dir / "brain_mask.nii.gz"
+
+    base_state = {
+        "job_id": job_id,
+        "status": "processing",
+        "error": None,
+        "result": None,
+        "input_path": str(input_path),
+        "mask_path": str(mask_path),
+        "labels_path": str(labels_path),
+        "brain_mask_path": str(brain_mask_path),
+        "base_result_path": str(base_result_path),
+        "pdf_path": str(pdf_path),
+        "original_filename": original_filename,
+        "prob_threshold": prob_threshold,
+        "min_lesion_voxels": min_lesion_voxels,
+        "skull_strip": skull_strip,
+    }
+    _save_job_state(job_id, base_state)
+
     try:
         engine = get_engine()
         if engine is None or not engine.model_loaded:
@@ -130,7 +192,12 @@ def _run_analysis_job(
             output_mask_path=mask_path,
             prob_threshold=prob_threshold,
             min_lesion_voxels=min_lesion_voxels,
+            skull_strip=skull_strip,
+            output_labels_path=labels_path,
+            output_brain_mask_path=brain_mask_path,
         )
+        base_result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
         generate_pdf_report(
             job_id=job_id,
             input_path=input_path,
@@ -141,19 +208,16 @@ def _run_analysis_job(
                 "filename": original_filename,
                 "prob_threshold": prob_threshold,
                 "min_lesion_voxels": min_lesion_voxels,
+                "skull_strip": skull_strip,
             },
         )
         _save_job_state(
             job_id,
             {
-                "job_id": job_id,
+                **base_state,
                 "status": "completed",
                 "error": None,
                 "result": result,
-                "input_path": str(input_path),
-                "mask_path": str(mask_path),
-                "pdf_path": str(pdf_path),
-                "original_filename": original_filename,
             },
         )
     except Exception as exc:
@@ -161,16 +225,77 @@ def _run_analysis_job(
         _save_job_state(
             job_id,
             {
-                "job_id": job_id,
+                **base_state,
                 "status": "failed",
                 "error": str(exc),
                 "result": None,
-                "input_path": str(input_path),
-                "mask_path": str(mask_path),
-                "pdf_path": str(pdf_path),
-                "original_filename": original_filename,
             },
         )
+
+
+def _run_batch_job(batch_id: str, job_specs: list[dict[str, Any]]) -> None:
+    """Process every scan in a cohort batch sequentially."""
+    for spec in job_specs:
+        _run_analysis_job(
+            job_id=spec["job_id"],
+            input_path=Path(spec["input_path"]),
+            mask_path=Path(spec["mask_path"]),
+            labels_path=Path(spec["labels_path"]),
+            pdf_path=Path(spec["pdf_path"]),
+            prob_threshold=spec["prob_threshold"],
+            min_lesion_voxels=spec["min_lesion_voxels"],
+            skull_strip=spec["skull_strip"],
+            original_filename=spec["original_filename"],
+        )
+
+
+def _build_batch_response(batch_state: dict[str, Any]) -> BatchStatusResponse:
+    items: list[BatchItemStatus] = []
+    completed = 0
+    failed = 0
+    processing = 0
+
+    for entry in batch_state["items"]:
+        jstate = _load_job_state(entry["job_id"])
+        status = jstate["status"] if jstate else "queued"
+        error = jstate.get("error") if jstate else None
+        result = jstate.get("result") if jstate else None
+        summary = result.get("summary") if isinstance(result, dict) else None
+
+        if status == "completed":
+            completed += 1
+        elif status == "failed":
+            failed += 1
+        elif status == "processing":
+            processing += 1
+
+        items.append(
+            BatchItemStatus(
+                subject_id=entry["subject_id"],
+                job_id=entry["job_id"],
+                filename=entry["filename"],
+                status=status,
+                error=error,
+                summary=summary,
+            )
+        )
+
+    total = len(items)
+    if completed + failed == total and total > 0:
+        batch_status = "failed" if completed == 0 and failed == total else "completed"
+    elif processing > 0 or completed > 0 or failed > 0:
+        batch_status = "processing"
+    else:
+        batch_status = "queued"
+
+    return BatchStatusResponse(
+        batch_id=batch_state["batch_id"],
+        status=batch_status,
+        total_subjects=total,
+        completed_subjects=completed,
+        failed_subjects=failed,
+        items=items,
+    )
 
 
 @asynccontextmanager
@@ -180,9 +305,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Migraine WMH Segmentation API",
+    title="NeuroWMH Segmentation API",
     description="Production REST API and WebGL neuroimaging platform for 3D T2-FLAIR WMH analysis.",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -219,12 +344,51 @@ async def health() -> HealthResponse:
     )
 
 
+def _create_queued_job(
+    filename: str,
+    raw_bytes: bytes,
+    prob_threshold: float,
+    min_lesion_voxels: int,
+    skull_strip: bool,
+) -> dict[str, Any]:
+    lower_name = Path(filename).name.lower()
+    ext = ".nii.gz" if lower_name.endswith(".nii.gz") else ".nii"
+
+    job_id = uuid.uuid4().hex
+    job_dir = JOBS_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = job_dir / f"input{ext}"
+    mask_path = job_dir / "mask.nii.gz"
+    labels_path = job_dir / "labels.nii.gz"
+    pdf_path = job_dir / "report.pdf"
+    input_path.write_bytes(raw_bytes)
+
+    state = {
+        "job_id": job_id,
+        "status": "queued",
+        "error": None,
+        "result": None,
+        "input_path": str(input_path),
+        "mask_path": str(mask_path),
+        "labels_path": str(labels_path),
+        "pdf_path": str(pdf_path),
+        "original_filename": Path(filename).name,
+        "prob_threshold": float(prob_threshold),
+        "min_lesion_voxels": int(min_lesion_voxels),
+        "skull_strip": bool(skull_strip),
+    }
+    _save_job_state(job_id, state)
+    return state
+
+
 @app.post("/api/v1/analyze", response_model=AnalyzeQueueResponse)
 async def analyze(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     prob_threshold: float = Form(0.5),
     min_lesion_voxels: int = Form(3),
+    skull_strip: bool = Form(False),
 ) -> AnalyzeQueueResponse:
     """Upload a 3D T2-FLAIR NIfTI volume and queue asynchronous WMH segmentation."""
     filename = Path(file.filename or "scan.nii.gz").name
@@ -234,51 +398,36 @@ async def analyze(
             status_code=400,
             detail="Unsupported file format. Upload a .nii or .nii.gz NIfTI volume.",
         )
-
     if not (0.0 < prob_threshold < 1.0):
         raise HTTPException(status_code=400, detail="prob_threshold must be between 0 and 1.")
     if min_lesion_voxels < 1:
         raise HTTPException(status_code=400, detail="min_lesion_voxels must be >= 1.")
 
-    job_id = uuid.uuid4().hex
-    job_dir = JOBS_ROOT / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    ext = ".nii.gz" if lower_name.endswith(".nii.gz") else ".nii"
-    input_path = job_dir / f"input{ext}"
-    mask_path = job_dir / "mask.nii.gz"
-    pdf_path = job_dir / "report.pdf"
-
     contents = await file.read()
     if not contents:
         raise HTTPException(status_code=400, detail="Uploaded NIfTI file is empty.")
-    input_path.write_bytes(contents)
 
-    _save_job_state(
-        job_id,
-        {
-            "job_id": job_id,
-            "status": "queued",
-            "error": None,
-            "result": None,
-            "input_path": str(input_path),
-            "mask_path": str(mask_path),
-            "pdf_path": str(pdf_path),
-            "original_filename": filename,
-        },
+    job_state = _create_queued_job(
+        filename=filename,
+        raw_bytes=contents,
+        prob_threshold=prob_threshold,
+        min_lesion_voxels=min_lesion_voxels,
+        skull_strip=skull_strip,
     )
 
     background_tasks.add_task(
         _run_analysis_job,
-        job_id,
-        input_path,
-        mask_path,
-        pdf_path,
+        job_state["job_id"],
+        Path(job_state["input_path"]),
+        Path(job_state["mask_path"]),
+        Path(job_state["labels_path"]),
+        Path(job_state["pdf_path"]),
         float(prob_threshold),
         int(min_lesion_voxels),
+        bool(skull_strip),
         filename,
     )
-    return AnalyzeQueueResponse(job_id=job_id, status="queued")
+    return AnalyzeQueueResponse(job_id=job_state["job_id"], status="queued")
 
 
 @app.get("/api/v1/jobs/{job_id}", response_model=JobStatusResponse)
@@ -292,6 +441,234 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
         status=state["status"],
         error=state.get("error"),
         result=state.get("result"),
+    )
+
+
+@app.post("/api/v1/jobs/{job_id}/filter", response_model=JobStatusResponse)
+async def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusResponse:
+    """Human-in-the-Loop QC: filter lesions by approved IDs and regenerate mask/JSON/PDF."""
+    state = _load_job_state(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    if state.get("status") != "completed" or not state.get("result"):
+        raise HTTPException(status_code=400, detail="Job must be completed before QC filtering.")
+
+    base_result_path = Path(state.get("base_result_path") or (JOBS_ROOT / job_id / "base_result.json"))
+    if base_result_path.exists():
+        base_result = json.loads(base_result_path.read_text(encoding="utf-8"))
+    else:
+        base_result = state["result"]
+
+    engine = get_engine()
+    thresholds = engine.cfg["inference"].get("lesion_load_thresholds_mm3") if engine else None
+
+    labels_path = Path(state.get("labels_path") or (JOBS_ROOT / job_id / "labels.nii.gz"))
+    mask_path = Path(state["mask_path"])
+    pdf_path = Path(state["pdf_path"])
+    input_path = Path(state["input_path"])
+
+    filtered_result = recompute_filtered_result(
+        base_result=base_result,
+        approved_lesion_ids=payload.approved_lesion_ids,
+        labels_nii_path=labels_path,
+        output_mask_path=mask_path,
+        thresholds=thresholds,
+    )
+
+    generate_pdf_report(
+        job_id=job_id,
+        input_path=input_path,
+        mask_path=mask_path,
+        result=filtered_result,
+        output_pdf_path=pdf_path,
+        params={
+            "filename": state.get("original_filename", input_path.name),
+            "prob_threshold": state.get("prob_threshold", 0.5),
+            "min_lesion_voxels": state.get("min_lesion_voxels", 3),
+            "skull_strip": state.get("skull_strip", False),
+        },
+    )
+
+    updated_state = {**state, "result": filtered_result}
+    _save_job_state(job_id, updated_state)
+
+    return JobStatusResponse(
+        job_id=job_id,
+        status=updated_state["status"],
+        error=updated_state.get("error"),
+        result=filtered_result,
+    )
+
+
+@app.post("/api/v1/batch", response_model=BatchStatusResponse)
+async def submit_batch(
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    prob_threshold: float = Form(0.5),
+    min_lesion_voxels: int = Form(3),
+    skull_strip: bool = Form(False),
+) -> BatchStatusResponse:
+    """Upload multiple NIfTI scans or a BIDS-structured .zip archive for cohort batch processing."""
+    if not (0.0 < prob_threshold < 1.0):
+        raise HTTPException(status_code=400, detail="prob_threshold must be between 0 and 1.")
+    if min_lesion_voxels < 1:
+        raise HTTPException(status_code=400, detail="min_lesion_voxels must be >= 1.")
+
+    discovered: list[tuple[str, str, bytes]] = []
+    for upload in files:
+        raw_name = upload.filename or "scan.nii.gz"
+        lower_name = raw_name.lower()
+        content = await upload.read()
+        if not content:
+            continue
+
+        if lower_name.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                    for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                        if info.is_dir():
+                            continue
+                        member_name = info.filename.replace("\\", "/")
+                        if "__MACOSX/" in member_name or Path(member_name).name.startswith("._"):
+                            continue
+                        if ".." in Path(member_name).parts:
+                            continue
+                        low_member = member_name.lower()
+                        if low_member.endswith(".nii.gz") or low_member.endswith(".nii"):
+                            subj_id = extract_subject_id(member_name)
+                            discovered.append((subj_id, Path(member_name).name, zf.read(info)))
+            except zipfile.BadZipFile as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{raw_name}': {exc}") from exc
+        elif lower_name.endswith(".nii.gz") or lower_name.endswith(".nii"):
+            subj_id = extract_subject_id(raw_name)
+            discovered.append((subj_id, Path(raw_name).name, content))
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file '{raw_name}'. Upload .nii, .nii.gz, or .zip archives.",
+            )
+
+    if not discovered:
+        raise HTTPException(status_code=400, detail="No valid .nii or .nii.gz volumes found in uploaded files.")
+
+    # Disambiguate colliding subject IDs cleanly
+    seen_counts: dict[str, int] = {}
+    batch_items: list[dict[str, Any]] = []
+    job_specs: list[dict[str, Any]] = []
+
+    for base_subj, fname, raw_bytes in discovered:
+        seen_counts[base_subj] = seen_counts.get(base_subj, 0) + 1
+        subj_id = base_subj if seen_counts[base_subj] == 1 else f"{base_subj}_{seen_counts[base_subj]}"
+
+        job_state = _create_queued_job(
+            filename=fname,
+            raw_bytes=raw_bytes,
+            prob_threshold=prob_threshold,
+            min_lesion_voxels=min_lesion_voxels,
+            skull_strip=skull_strip,
+        )
+        batch_items.append(
+            {
+                "subject_id": subj_id,
+                "job_id": job_state["job_id"],
+                "filename": fname,
+            }
+        )
+        job_specs.append(job_state)
+
+    batch_id = uuid.uuid4().hex
+    batch_state = {"batch_id": batch_id, "items": batch_items}
+    _save_batch_state(batch_id, batch_state)
+
+    background_tasks.add_task(_run_batch_job, batch_id, job_specs)
+    return _build_batch_response(batch_state)
+
+
+@app.get("/api/v1/batch/{batch_id}", response_model=BatchStatusResponse)
+async def get_batch_status(batch_id: str) -> BatchStatusResponse:
+    """Return progress and per-subject biomarker summaries for a cohort batch."""
+    batch_state = _load_batch_state(batch_id)
+    if batch_state is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    return _build_batch_response(batch_state)
+
+
+@app.get("/api/v1/batch/{batch_id}/export.csv")
+async def export_batch_csv(batch_id: str) -> Response:
+    """Export a BIDS-ready cohort statistical CSV with FAIR provenance columns."""
+    batch_state = _load_batch_state(batch_id)
+    if batch_state is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "subject_id",
+            "job_id",
+            "filename",
+            "status",
+            "brain_volume_ml",
+            "total_wmh_ml",
+            "total_wmh_mm3",
+            "normalized_wmh_pct",
+            "pwmh_ml",
+            "dwmh_ml",
+            "left_wmh_ml",
+            "right_wmh_ml",
+            "asymmetry_index",
+            "lesion_count",
+            "mean_volume_mm3",
+            "largest_lesion_mm3",
+            "burden_level",
+            "voxel_spacing_mm",
+            "prob_threshold",
+            "min_lesion_voxels",
+            "skull_strip",
+            "checkpoint_sha256",
+        ]
+    )
+
+    for entry in batch_state["items"]:
+        jstate = _load_job_state(entry["job_id"]) or {}
+        status = jstate.get("status", "queued")
+        res = jstate.get("result") or {}
+        s = res.get("summary") or {}
+        prov = res.get("provenance") or {}
+        spacing = "x".join(str(v) for v in s.get("voxel_spacing_mm", [])) if s.get("voxel_spacing_mm") else ""
+
+        writer.writerow(
+            [
+                entry["subject_id"],
+                entry["job_id"],
+                entry["filename"],
+                status,
+                s.get("brain_volume_ml", ""),
+                s.get("total_volume_ml", ""),
+                s.get("total_volume_mm3", ""),
+                s.get("normalized_wmh_pct", ""),
+                s.get("pwmh_ml", ""),
+                s.get("dwmh_ml", ""),
+                s.get("left_wmh_ml", ""),
+                s.get("right_wmh_ml", ""),
+                s.get("asymmetry_index", ""),
+                s.get("lesion_count", ""),
+                s.get("mean_volume_mm3", ""),
+                s.get("largest_lesion_mm3", ""),
+                s.get("burden_level", ""),
+                spacing,
+                prov.get("prob_threshold", jstate.get("prob_threshold", "")),
+                prov.get("min_lesion_voxels", jstate.get("min_lesion_voxels", "")),
+                prov.get("skull_strip", jstate.get("skull_strip", "")),
+                prov.get("checkpoint_sha256", ""),
+            ]
+        )
+
+    csv_bytes = output.getvalue().encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="wmh_cohort_{batch_id[:8]}.csv"'},
     )
 
 

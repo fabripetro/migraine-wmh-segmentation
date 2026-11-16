@@ -9,9 +9,11 @@ services:
       - WMH_DEVICE=auto
       - WMH_JOBS_DIR=/tmp/wmh_jobs
       - MPLCONFIGDIR=/tmp/matplotlib
+      - HD_BET_PARAMS_DIR=/root/.hd-bet
     volumes:
       - ./checkpoints:/app/checkpoints:ro
       - wmh_jobs:/tmp/wmh_jobs
+      - hdbet_weights:/root/.hd-bet
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
       interval: 30s
@@ -22,3 +24,4 @@ services:
 
 volumes:
   wmh_jobs:
+  hdbet_weights:

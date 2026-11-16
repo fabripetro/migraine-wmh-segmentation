@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
     WMH_JOBS_DIR=/tmp/wmh_jobs \
     WMH_CHECKPOINT_PATH=checkpoints/best_model.pth \
-    WMH_DEVICE=auto
+    WMH_DEVICE=auto \
+    HD_BET_PARAMS_DIR=/root/.hd-bet
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
@@ -29,7 +30,7 @@ COPY frontend/ ./frontend/
 COPY app/ ./app/
 COPY README.md ./
 
-RUN mkdir -p /app/checkpoints /tmp/wmh_jobs /tmp/matplotlib
+RUN mkdir -p /app/checkpoints /tmp/wmh_jobs /tmp/matplotlib /root/.hd-bet
 
 EXPOSE 8000
 

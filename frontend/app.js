@@ -2,8 +2,11 @@
   "use strict";
 
   const state = {
-    selectedFile: null,
+    selectedFiles: [],
+    isBatchMode: false,
+    batchId: null,
     jobId: null,
+    currentScanName: "FLAIR.nii.gz",
     result: null,
     pollHandle: null,
     timerHandle: null,
@@ -14,6 +17,7 @@
     nvAttached: false,
     volumesLoaded: false,
     inventoryOpen: false,
+    qcFilterPromise: Promise.resolve(),
   };
 
   const dom = {
@@ -27,6 +31,7 @@
     probThresholdVal: document.getElementById("prob-threshold-val"),
     minVoxels: document.getElementById("min-voxels"),
     minVoxelsVal: document.getElementById("min-voxels-val"),
+    skullStripToggle: document.getElementById("skull-strip-toggle"),
     analyzeBtn: document.getElementById("analyze-btn"),
     analyzeBtnText: document.getElementById("analyze-btn-text"),
     jobStatusBox: document.getElementById("job-status-box"),
@@ -34,6 +39,11 @@
     jobIdLabel: document.getElementById("job-id-label"),
     jobTimer: document.getElementById("job-timer"),
     jobErrorMsg: document.getElementById("job-error-msg"),
+    batchQueueBox: document.getElementById("batch-queue-box"),
+    batchProgressText: document.getElementById("batch-progress-text"),
+    batchProgressBar: document.getElementById("batch-progress-bar"),
+    batchSubjectList: document.getElementById("batch-subject-list"),
+    dlCsvBtn: document.getElementById("dl-csv-btn"),
     errorAlert: document.getElementById("error-alert"),
     errorAlertText: document.getElementById("error-alert-text"),
     errorAlertClose: document.getElementById("error-alert-close"),
@@ -48,11 +58,15 @@
     metricCount: document.getElementById("metric-count"),
     metricVolMm3: document.getElementById("metric-vol-mm3"),
     metricVolMl: document.getElementById("metric-vol-ml"),
+    metricNormPct: document.getElementById("metric-norm-pct"),
+    metricCompartmentSplit: document.getElementById("metric-compartment-split"),
     metricMeanVol: document.getElementById("metric-mean-vol"),
     metricMaxVol: document.getElementById("metric-max-vol"),
+    metricLateralitySplit: document.getElementById("metric-laterality-split"),
     metricBurden: document.getElementById("metric-burden"),
     metricTime: document.getElementById("metric-time"),
     metricSpacing: document.getElementById("metric-spacing"),
+    viewerTitleLabel: document.getElementById("viewer-title-label"),
     glCanvas: document.getElementById("gl"),
     viewerPlaceholder: document.getElementById("viewer-placeholder"),
     crosshairReadout: document.getElementById("crosshair-readout"),
@@ -60,6 +74,7 @@
     inventoryChevron: document.getElementById("inventory-chevron"),
     inventoryPanelBody: document.getElementById("inventory-panel-body"),
     inventorySubtitle: document.getElementById("inventory-subtitle"),
+    qcSyncIndicator: document.getElementById("qc-sync-indicator"),
     lesionTableBody: document.getElementById("lesion-table-body"),
   };
 
@@ -147,21 +162,31 @@
     }
   }
 
-  function validateNiftiFile(file) {
+  function isSupportedUpload(file) {
     if (!file) return false;
     const lower = file.name.toLowerCase();
-    return lower.endsWith(".nii") || lower.endsWith(".nii.gz");
+    return lower.endsWith(".nii") || lower.endsWith(".nii.gz") || lower.endsWith(".zip");
   }
 
-  function selectFile(file) {
-    if (!validateNiftiFile(file)) {
-      showErrorAlert("Unsupported file format. Please select a .nii or .nii.gz NIfTI volume.");
+  function selectFiles(fileList) {
+    const files = Array.from(fileList || []).filter(isSupportedUpload);
+    if (!files.length) {
+      showErrorAlert("Unsupported file format. Please select .nii, .nii.gz, or a BIDS .zip archive.");
       return;
     }
     showErrorAlert(null);
-    state.selectedFile = file;
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
-    dom.selectedFileLabel.textContent = `${file.name} (${sizeMb} MB)`;
+    state.selectedFiles = files;
+    state.isBatchMode = files.length > 1 || files.some((f) => f.name.toLowerCase().endsWith(".zip"));
+
+    if (files.length === 1) {
+      const f = files[0];
+      const sizeMb = (f.size / (1024 * 1024)).toFixed(2);
+      dom.selectedFileLabel.textContent = `${f.name} (${sizeMb} MB)`;
+      dom.analyzeBtnText.textContent = state.isBatchMode ? "Run Cohort Batch" : "Run Segmentation";
+    } else {
+      dom.selectedFileLabel.textContent = `${files.length} scans queued for cohort batch`;
+      dom.analyzeBtnText.textContent = `Run Batch (${files.length} scans)`;
+    }
     dom.selectedFileLabel.classList.remove("hidden");
     dom.analyzeBtn.disabled = false;
   }
@@ -209,17 +234,55 @@
     }
   }
 
-  function renderBiomarkers(result) {
-    const s = result.summary;
-    const lesions = result.lesions || [];
+  function computeClientSummaryFromLesions(baseSummary, lesions) {
+    const active = (lesions || []).filter((item) => item.approved !== false);
+    const count = active.length;
+    const totalMm3 = active.reduce((acc, l) => acc + Number(l.volume_mm3 || 0), 0);
+    const totalMl = totalMm3 / 1000.0;
+    const meanMm3 = count > 0 ? totalMm3 / count : 0.0;
+    const maxMm3 = count > 0 ? Math.max(...active.map((l) => Number(l.volume_mm3 || 0))) : 0.0;
 
+    const pwmhMl = active.filter((l) => l.location === "PWMH").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
+    const dwmhMl = active.filter((l) => l.location === "DWMH").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
+    const leftMl = active.filter((l) => l.hemisphere === "Left").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
+    const rightMl = active.filter((l) => l.hemisphere === "Right").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
+    const latDenom = leftMl + rightMl;
+    const asym = latDenom > 0 ? (leftMl - rightMl) / latDenom : 0.0;
+
+    const brainMl = Number(baseSummary.brain_volume_ml || 0);
+    const normPct = brainMl > 0 ? (totalMl / brainMl) * 100.0 : 0.0;
+    let burden = "Low";
+    if (totalMm3 >= 5000) burden = "High";
+    else if (totalMm3 >= 1000) burden = "Moderate";
+
+    return {
+      ...baseSummary,
+      lesion_count: count,
+      total_volume_mm3: Number(totalMm3.toFixed(3)),
+      total_volume_ml: Number(totalMl.toFixed(4)),
+      mean_volume_mm3: Number(meanMm3.toFixed(3)),
+      largest_lesion_mm3: Number(maxMm3.toFixed(3)),
+      burden_level: burden,
+      normalized_wmh_pct: Number(normPct.toFixed(4)),
+      pwmh_ml: Number(pwmhMl.toFixed(4)),
+      dwmh_ml: Number(dwmhMl.toFixed(4)),
+      left_wmh_ml: Number(leftMl.toFixed(4)),
+      right_wmh_ml: Number(rightMl.toFixed(4)),
+      asymmetry_index: Number(asym.toFixed(4)),
+    };
+  }
+
+  function renderSummaryCards(s) {
     dom.metricCount.textContent = String(s.lesion_count);
     dom.metricVolMm3.textContent = `${Number(s.total_volume_mm3).toFixed(1)} mm³`;
     dom.metricVolMl.textContent = `${Number(s.total_volume_ml).toFixed(4)} mL`;
+    dom.metricNormPct.textContent = `Norm: ${Number(s.normalized_wmh_pct || 0).toFixed(3)}% · Brain: ${Number(s.brain_volume_ml || 0).toFixed(0)} mL`;
     dom.metricMeanVol.textContent = `Mean: ${Number(s.mean_volume_mm3).toFixed(1)} mm³`;
     dom.metricMaxVol.textContent = `${Number(s.largest_lesion_mm3).toFixed(1)} mm³`;
+    dom.metricCompartmentSplit.textContent = `PWMH: ${Number(s.pwmh_ml || 0).toFixed(3)} · DWMH: ${Number(s.dwmh_ml || 0).toFixed(3)} mL`;
+    dom.metricLateralitySplit.textContent = `L: ${Number(s.left_wmh_ml || 0).toFixed(2)} · R: ${Number(s.right_wmh_ml || 0).toFixed(2)} · AI: ${Number(s.asymmetry_index || 0).toFixed(2)}`;
     dom.metricTime.textContent = `${Number(s.inference_time_sec).toFixed(2)}s`;
-    dom.metricSpacing.textContent = `${s.voxel_spacing_mm.map((v) => Number(v).toFixed(2)).join("×")} mm`;
+    dom.metricSpacing.textContent = `Grid: ${s.voxel_spacing_mm.map((v) => Number(v).toFixed(2)).join("×")} mm`;
 
     const burdenStyles = {
       Low: "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30",
@@ -228,8 +291,11 @@
     };
     dom.metricBurden.className = `inline-flex items-center px-2 py-0.5 rounded text-xs font-mono font-semibold ${burdenStyles[s.burden_level] || "bg-[#18181b] border border-[#27272a] text-zinc-400"}`;
     dom.metricBurden.textContent = s.burden_level;
+  }
 
-    renderLesionTable(lesions, Number(s.total_volume_mm3));
+  function renderBiomarkers(result) {
+    renderSummaryCards(result.summary);
+    renderLesionTable(result.lesions || []);
   }
 
   function focusLesion(centroidMm, rowEl) {
@@ -251,43 +317,130 @@
     }
   }
 
-  function renderLesionTable(lesions, totalVolume) {
+  async function refreshMaskOverlay(jobId) {
+    if (!state.nv || !state.nvAttached || !state.volumesLoaded) return;
+    const savedCrosshair = state.nv.scene?.crosshairPos ? [...state.nv.scene.crosshairPos] : null;
+    const overlayOpacity = state.overlayVisible ? parseFloat(dom.maskOpacity.value) : 0.0;
+    try {
+      if (state.nv.volumes && state.nv.volumes.length > 1) {
+        state.nv.removeVolume(state.nv.volumes[1]);
+      }
+      await state.nv.addVolumeFromUrl({
+        url: `/api/v1/jobs/${jobId}/mask?t=${Date.now()}`,
+        name: "wmh_mask.nii.gz",
+        colormap: "red",
+        cal_min: 0.5,
+        cal_max: 1.0,
+        opacity: overlayOpacity,
+      });
+      if (savedCrosshair) {
+        state.nv.scene.crosshairPos = savedCrosshair;
+      }
+      state.nv.drawScene();
+    } catch (err) {
+      console.warn("Failed refreshing filtered mask overlay:", err);
+    }
+  }
+
+  function queueBackendQcSync(jobId, approvedIds) {
+    dom.qcSyncIndicator.classList.remove("hidden");
+    state.qcFilterPromise = state.qcFilterPromise
+      .then(async () => {
+        const resp = await fetch(`/api/v1/jobs/${jobId}/filter`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ approved_lesion_ids: approvedIds }),
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.detail || `QC filter failed (HTTP ${resp.status})`);
+        }
+        const updated = await resp.json();
+        if (updated.result && state.jobId === jobId) {
+          state.result = updated.result;
+          renderSummaryCards(updated.result.summary);
+          await refreshMaskOverlay(jobId);
+        }
+      })
+      .catch((err) => {
+        showErrorAlert(err.message || "Failed syncing QC lesion filter.");
+      })
+      .finally(() => {
+        dom.qcSyncIndicator.classList.add("hidden");
+      });
+  }
+
+  function handleQcToggle(lesionId, checked, rowEl) {
+    if (!state.result || !state.jobId) return;
+    const lesions = state.result.lesions || [];
+    const target = lesions.find((l) => l.id === lesionId);
+    if (!target) return;
+    target.approved = checked;
+
+    rowEl.classList.toggle("lesion-row-excluded", !checked);
+    const updatedSummary = computeClientSummaryFromLesions(state.result.summary, lesions);
+    state.result.summary = updatedSummary;
+    renderSummaryCards(updatedSummary);
+
+    const approvedIds = lesions.filter((l) => l.approved !== false).map((l) => l.id);
+    dom.inventorySubtitle.textContent = `${approvedIds.length}/${lesions.length} approved`;
+    queueBackendQcSync(state.jobId, approvedIds);
+  }
+
+  function renderLesionTable(lesions) {
     dom.lesionTableBody.innerHTML = "";
-    dom.inventorySubtitle.textContent = `${lesions.length} lesion${lesions.length === 1 ? "" : "s"}`;
+    const approvedCount = lesions.filter((l) => l.approved !== false).length;
+    dom.inventorySubtitle.textContent = `${approvedCount}/${lesions.length} approved`;
 
     if (!lesions.length) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td colspan="6" class="px-3.5 py-5 text-center text-zinc-500">No WMH lesions detected above current thresholds.</td>`;
+      tr.innerHTML = `<td colspan="8" class="px-3.5 py-5 text-center text-zinc-500">No WMH lesions detected above current thresholds.</td>`;
       dom.lesionTableBody.appendChild(tr);
       return;
     }
 
-    const denom = totalVolume > 0 ? totalVolume : 1;
     lesions.forEach((item) => {
-      const share = ((Number(item.volume_mm3) / denom) * 100).toFixed(1);
+      const isApproved = item.approved !== false;
       const [cx, cy, cz] = item.centroid_mm.map((v) => Number(v).toFixed(2));
+      const loc = item.location || "DWMH";
+      const hemi = item.hemisphere || "Midline";
+      const locBadge =
+        loc === "PWMH"
+          ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
+          : "bg-zinc-800 text-zinc-300 border border-zinc-700";
+
       const tr = document.createElement("tr");
-      tr.className = "lesion-row";
+      tr.className = `lesion-row${isApproved ? "" : " lesion-row-excluded"}`;
       tr.innerHTML = `
-        <td class="px-3.5 py-2 font-mono font-medium text-zinc-200">#${item.id}</td>
-        <td class="px-3.5 py-2 font-mono text-zinc-400">${item.voxels}</td>
-        <td class="px-3.5 py-2 font-mono text-zinc-100">${Number(item.volume_mm3).toFixed(2)}</td>
-        <td class="px-3.5 py-2 font-mono text-zinc-400">${share}%</td>
-        <td class="px-3.5 py-2 font-mono text-zinc-400">(${cx}, ${cy}, ${cz})</td>
-        <td class="px-3.5 py-2 text-right">
+        <td class="px-3 py-2" data-qc-cell="1">
+          <input type="checkbox" class="qc-checkbox" ${isApproved ? "checked" : ""} aria-label="Include lesion #${item.id}" />
+        </td>
+        <td class="px-3 py-2 font-mono font-medium text-zinc-200">#${item.id}</td>
+        <td class="px-3 py-2"><span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${locBadge}">${loc}</span></td>
+        <td class="px-3 py-2 font-mono text-zinc-300 text-[11px]">${hemi}</td>
+        <td class="px-3 py-2 font-mono text-zinc-400">${item.voxels}</td>
+        <td class="px-3 py-2 font-mono text-zinc-100">${Number(item.volume_mm3).toFixed(2)}</td>
+        <td class="px-3 py-2 font-mono text-zinc-400">(${cx}, ${cy}, ${cz})</td>
+        <td class="px-3 py-2 text-right">
           <span class="inline-flex items-center px-1.5 py-0.5 rounded bg-[#18181b] border border-[#27272a] text-[#22d3ee] font-mono text-[10px]">Focus</span>
         </td>
       `;
+
+      const checkbox = tr.querySelector(".qc-checkbox");
+      checkbox.addEventListener("click", (e) => e.stopPropagation());
+      checkbox.addEventListener("change", (e) => handleQcToggle(item.id, e.target.checked, tr));
+
       tr.addEventListener("click", () => focusLesion(item.centroid_mm, tr));
       dom.lesionTableBody.appendChild(tr);
     });
   }
 
-  async function loadViewerVolumes(jobId, result) {
+  async function loadViewerVolumes(jobId, result, displayName = null) {
     if (!state.nv) return;
-    const origName = state.selectedFile ? state.selectedFile.name : "input.nii.gz";
+    const origName = displayName || state.currentScanName || "FLAIR.nii.gz";
     const overlayOpacity = state.overlayVisible ? parseFloat(dom.maskOpacity.value) : 0.0;
 
+    dom.viewerTitleLabel.textContent = `MPR Viewer · ${origName}`;
     dom.viewerPlaceholder.classList.add("hidden");
     dom.glCanvas.classList.remove("hidden");
 
@@ -301,7 +454,7 @@
           opacity: 1.0,
         },
         {
-          url: `/api/v1/jobs/${jobId}/mask`,
+          url: `/api/v1/jobs/${jobId}/mask?t=${Date.now()}`,
           name: "wmh_mask.nii.gz",
           colormap: "red",
           cal_min: 0.5,
@@ -311,8 +464,9 @@
       ]);
       state.volumesLoaded = true;
 
-      if (result.lesions && result.lesions.length > 0) {
-        focusLesion(result.lesions[0].centroid_mm, dom.lesionTableBody.querySelector("tr"));
+      const firstActive = (result.lesions || []).find((l) => l.approved !== false) || (result.lesions || [])[0];
+      if (firstActive) {
+        focusLesion(firstActive.centroid_mm, dom.lesionTableBody.querySelector("tr"));
       }
     } catch (err) {
       console.error("Failed loading volumes into NiiVue:", err);
@@ -326,6 +480,27 @@
     dom.dlMaskBtn.disabled = !enabled;
     dom.dlJsonBtn.disabled = !enabled;
     dom.dlPdfBtn.disabled = !enabled;
+  }
+
+  async function inspectCompletedJob(jobId, displayName = null) {
+    try {
+      const resp = await fetch(`/api/v1/jobs/${jobId}`);
+      if (!resp.ok) throw new Error(`Failed loading subject job (HTTP ${resp.status})`);
+      const data = await resp.json();
+      if (data.status !== "completed" || !data.result) {
+        throw new Error(data.error || `Subject job is ${data.status}`);
+      }
+      state.jobId = jobId;
+      state.currentScanName = displayName || `${jobId.slice(0, 8)}.nii.gz`;
+      state.result = data.result;
+      setStatusUI("completed", jobId, null);
+      enableExports(true);
+      renderBiomarkers(data.result);
+      setInventoryExpanded(Boolean(data.result?.lesions?.length));
+      await loadViewerVolumes(jobId, data.result, state.currentScanName);
+    } catch (err) {
+      showErrorAlert(err.message || "Unable to open selected subject.");
+    }
   }
 
   async function pollJob(jobId) {
@@ -344,7 +519,7 @@
         enableExports(true);
         renderBiomarkers(data.result);
         setInventoryExpanded(Boolean(data.result?.lesions?.length));
-        await loadViewerVolumes(jobId, data.result);
+        await loadViewerVolumes(jobId, data.result, state.currentScanName);
       } else if (data.status === "failed") {
         stopTimers();
         dom.analyzeBtn.disabled = false;
@@ -358,8 +533,79 @@
     }
   }
 
+  function renderBatchQueue(batchData) {
+    dom.batchQueueBox.classList.remove("hidden");
+    const done = Number(batchData.completed_subjects) + Number(batchData.failed_subjects);
+    const total = Math.max(1, Number(batchData.total_subjects));
+    dom.batchProgressText.textContent = `Processed ${done} / ${batchData.total_subjects}`;
+    dom.batchProgressBar.style.width = `${Math.round((done / total) * 100)}%`;
+
+    dom.dlCsvBtn.disabled = batchData.completed_subjects < 1;
+    dom.batchSubjectList.innerHTML = "";
+
+    (batchData.items || []).forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const activeCls = state.jobId === item.job_id ? " batch-item-active" : "";
+      btn.className = `w-full text-left px-2 py-1.5 rounded border border-[#27272a] bg-[#111114] hover:bg-[#18181b] flex items-center justify-between gap-2 text-[11px] transition${activeCls}`;
+
+      const statusBadge =
+        item.status === "completed"
+          ? `<span class="font-mono text-[10px] text-emerald-400">${item.summary ? `${Number(item.summary.total_volume_ml).toFixed(2)} mL` : "OK"}</span>`
+          : item.status === "failed"
+          ? `<span class="font-mono text-[10px] text-rose-400">Failed</span>`
+          : item.status === "processing"
+          ? `<span class="font-mono text-[10px] text-[#22d3ee] animate-pulse">Running</span>`
+          : `<span class="font-mono text-[10px] text-zinc-500">Queued</span>`;
+
+      btn.innerHTML = `
+        <span class="font-mono text-zinc-200 truncate">${item.subject_id}</span>
+        ${statusBadge}
+      `;
+
+      if (item.status === "completed") {
+        btn.addEventListener("click", async () => {
+          await inspectCompletedJob(item.job_id, item.filename);
+          renderBatchQueue(batchData);
+        });
+      } else if (item.status === "failed" && item.error) {
+        btn.addEventListener("click", () => showErrorAlert(`${item.subject_id}: ${item.error}`));
+      }
+      dom.batchSubjectList.appendChild(btn);
+    });
+  }
+
+  async function pollBatch(batchId) {
+    try {
+      const resp = await fetch(`/api/v1/batch/${batchId}`);
+      if (!resp.ok) throw new Error(`Batch poll failed (HTTP ${resp.status})`);
+      const data = await resp.json();
+      renderBatchQueue(data);
+
+      // Auto-load the first completed subject into the 3D viewer if nothing is loaded yet
+      if (!state.volumesLoaded) {
+        const firstDone = (data.items || []).find((i) => i.status === "completed");
+        if (firstDone) {
+          await inspectCompletedJob(firstDone.job_id, firstDone.filename);
+          renderBatchQueue(data);
+        }
+      }
+
+      if (data.status === "completed" || data.status === "failed") {
+        stopTimers();
+        dom.analyzeBtn.disabled = false;
+        dom.analyzeBtnText.textContent = "Run Cohort Batch";
+      }
+    } catch (err) {
+      stopTimers();
+      showErrorAlert(err.message || "Batch polling error.");
+      dom.analyzeBtn.disabled = false;
+      dom.analyzeBtnText.textContent = "Run Cohort Batch";
+    }
+  }
+
   async function submitAnalysis() {
-    if (!state.selectedFile) return;
+    if (!state.selectedFiles.length) return;
 
     stopTimers();
     showErrorAlert(null);
@@ -367,15 +613,49 @@
     state.result = null;
     state.volumesLoaded = false;
 
-    dom.analyzeBtn.disabled = true;
-    dom.analyzeBtnText.textContent = "Segmenting...";
-
     const formData = new FormData();
-    formData.append("file", state.selectedFile);
     formData.append("prob_threshold", dom.probThreshold.value);
     formData.append("min_lesion_voxels", dom.minVoxels.value);
+    formData.append("skull_strip", dom.skullStripToggle.checked ? "true" : "false");
 
+    dom.analyzeBtn.disabled = true;
     startTimers();
+
+    if (state.isBatchMode) {
+      dom.jobStatusBox.classList.add("hidden");
+      dom.analyzeBtnText.textContent = "Processing Cohort...";
+      state.selectedFiles.forEach((f) => formData.append("files", f));
+      try {
+        const resp = await fetch("/api/v1/batch", {
+          method: "POST",
+          body: formData,
+        });
+        if (!resp.ok) {
+          const errBody = await resp.json().catch(() => ({}));
+          throw new Error(errBody.detail || `Batch upload failed (HTTP ${resp.status})`);
+        }
+        const batchData = await resp.json();
+        state.batchId = batchData.batch_id;
+        state.jobId = null;
+        renderBatchQueue(batchData);
+        state.pollHandle = setInterval(() => pollBatch(batchData.batch_id), 1000);
+        await pollBatch(batchData.batch_id);
+      } catch (err) {
+        stopTimers();
+        showErrorAlert(err.message);
+        dom.analyzeBtn.disabled = false;
+        dom.analyzeBtnText.textContent = "Run Cohort Batch";
+      }
+      return;
+    }
+
+    // Single-scan workflow
+    dom.batchQueueBox.classList.add("hidden");
+    state.batchId = null;
+    state.currentScanName = state.selectedFiles[0].name;
+    dom.analyzeBtnText.textContent = "Segmenting...";
+    formData.append("file", state.selectedFiles[0]);
+
     try {
       const resp = await fetch("/api/v1/analyze", {
         method: "POST",
@@ -458,7 +738,6 @@
       setInventoryExpanded(!state.inventoryOpen);
     });
 
-    // Dropzone, Empty State CTA & File Input
     dom.dropzone.addEventListener("click", () => dom.fileInput.click());
     dom.emptyUploadBtn.addEventListener("click", () => dom.fileInput.click());
     dom.dropzone.addEventListener("keydown", (e) => {
@@ -469,7 +748,7 @@
     });
     dom.fileInput.addEventListener("change", (e) => {
       if (e.target.files && e.target.files.length > 0) {
-        selectFile(e.target.files[0]);
+        selectFiles(e.target.files);
       }
     });
     ["dragenter", "dragover"].forEach((evtName) => {
@@ -488,7 +767,7 @@
     });
     dom.dropzone.addEventListener("drop", (e) => {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        selectFile(e.dataTransfer.files[0]);
+        selectFiles(e.dataTransfer.files);
       }
     });
 
@@ -499,6 +778,9 @@
     });
     dom.dlPdfBtn.addEventListener("click", () => {
       if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/report.pdf`;
+    });
+    dom.dlCsvBtn.addEventListener("click", () => {
+      if (state.batchId) window.location.href = `/api/v1/batch/${state.batchId}/export.csv`;
     });
     dom.dlJsonBtn.addEventListener("click", () => {
       if (!state.result) return;

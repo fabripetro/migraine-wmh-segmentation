@@ -92,6 +92,14 @@ input[type="range"].pacs-slider::-moz-range-thumb {
   cursor: pointer;
 }
 
+/* Compact QC checkbox */
+input[type="checkbox"].qc-checkbox {
+  accent-color: #06b6d4;
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
+
 /* WebGL stage & canvas */
 .viewer-stage {
   position: relative;
@@ -122,10 +130,10 @@ input[type="range"].pacs-slider::-moz-range-thumb {
   border-color: rgba(6, 182, 212, 0.35) !important;
 }
 
-/* Lesion table rows */
+/* Lesion & batch rows */
 .lesion-row {
   cursor: pointer;
-  transition: background-color 120ms ease;
+  transition: background-color 120ms ease, opacity 120ms ease;
 }
 
 .lesion-row:hover {
@@ -134,4 +142,13 @@ input[type="range"].pacs-slider::-moz-range-thumb {
 
 .lesion-row-selected {
   background-color: rgba(6, 182, 212, 0.11) !important;
+}
+
+.lesion-row-excluded {
+  opacity: 0.42;
+}
+
+.batch-item-active {
+  background-color: rgba(6, 182, 212, 0.12);
+  border-color: rgba(6, 182, 212, 0.4) !important;
 }
