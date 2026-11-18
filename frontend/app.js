@@ -168,27 +168,53 @@
   function isSupportedUpload(file) {
     if (!file) return false;
     const lower = file.name.toLowerCase();
-    return lower.endsWith(".nii") || lower.endsWith(".nii.gz") || lower.endsWith(".zip");
+    return (
+      lower.endsWith(".nii") ||
+      lower.endsWith(".nii.gz") ||
+      lower.endsWith(".dcm") ||
+      lower.endsWith(".dicom") ||
+      lower.endsWith(".ima") ||
+      lower.endsWith(".zip") ||
+      !lower.includes(".")
+    );
+  }
+
+  function isDicomSliceFile(file) {
+    if (!file) return false;
+    const lower = file.name.toLowerCase();
+    return lower.endsWith(".dcm") || lower.endsWith(".dicom") || lower.endsWith(".ima") || !lower.includes(".");
   }
 
   function selectFiles(fileList) {
     const files = Array.from(fileList || []).filter(isSupportedUpload);
     if (!files.length) {
-      showErrorAlert("Unsupported file format. Please select .nii, .nii.gz, or a BIDS .zip archive.");
+      showErrorAlert("Unsupported file format. Please select .nii, .nii.gz, DICOM (.dcm), or a .zip archive.");
+      return;
+    }
+    if (files.length === 1 && isDicomSliceFile(files[0])) {
+      showErrorAlert("A single 2D DICOM slice cannot build a 3D MRI scan. Select all .dcm slices of the exam or upload a DICOM .zip archive.");
       return;
     }
     showErrorAlert(null);
     state.selectedFiles = files;
-    state.isBatchMode = files.length > 1 || files.some((f) => f.name.toLowerCase().endsWith(".zip"));
+    state.isBatchMode =
+      files.length > 1 ||
+      files.some((f) => f.name.toLowerCase().endsWith(".zip")) ||
+      files.some(isDicomSliceFile);
 
     if (files.length === 1) {
       const f = files[0];
       const sizeMb = (f.size / (1024 * 1024)).toFixed(2);
       dom.selectedFileLabel.textContent = `${f.name} (${sizeMb} MB)`;
-      dom.analyzeBtnText.textContent = state.isBatchMode ? "Run Cohort Batch" : "Run Segmentation";
+      dom.analyzeBtnText.textContent = f.name.toLowerCase().endsWith(".zip")
+        ? "Run Archive Analysis"
+        : "Run Segmentation";
+    } else if (files.every(isDicomSliceFile)) {
+      dom.selectedFileLabel.textContent = `${files.length} DICOM slices selected`;
+      dom.analyzeBtnText.textContent = "Analyze DICOM Series";
     } else {
-      dom.selectedFileLabel.textContent = `${files.length} scans queued for cohort batch`;
-      dom.analyzeBtnText.textContent = `Run Batch (${files.length} scans)`;
+      dom.selectedFileLabel.textContent = `${files.length} files queued for batch`;
+      dom.analyzeBtnText.textContent = `Run Batch (${files.length} files)`;
     }
     dom.selectedFileLabel.classList.remove("hidden");
     dom.analyzeBtn.disabled = false;

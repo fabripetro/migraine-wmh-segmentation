@@ -34,6 +34,12 @@ from api.schemas import (  # noqa: E402
     HealthResponse,
     JobStatusResponse,
 )
+from src.dicom_utils import (  # noqa: E402
+    convert_dicom_blobs_to_nifti,
+    extract_flair_nifti_from_zip,
+    is_dicom_bytes,
+    is_dicom_filename,
+)
 from src.inference_engine import WMHInferenceEngine, recompute_filtered_result  # noqa: E402
 
 logger = logging.getLogger("wmh.api")
@@ -422,13 +428,20 @@ async def analyze(
     min_lesion_voxels: int = Form(3),
     skull_strip: bool = Form(False),
 ) -> AnalyzeQueueResponse:
-    """Upload a 3D T2-FLAIR NIfTI volume and queue asynchronous WMH segmentation."""
+    """Upload a 3D T2-FLAIR NIfTI volume or single-exam DICOM .zip archive and queue segmentation."""
     filename = Path(file.filename or "scan.nii.gz").name
     lower_name = filename.lower()
-    if not (lower_name.endswith(".nii.gz") or lower_name.endswith(".nii")):
+    is_nifti = lower_name.endswith(".nii.gz") or lower_name.endswith(".nii")
+    is_zip = lower_name.endswith(".zip")
+    if is_dicom_filename(filename):
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file format. Upload a .nii or .nii.gz NIfTI volume.",
+            detail="A single 2D DICOM slice cannot form a 3D MRI volume. Upload a DICOM .zip archive or drop multiple .dcm slices together.",
+        )
+    if not (is_nifti or is_zip):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file format. Upload a .nii, .nii.gz NIfTI volume, or a clinical DICOM .zip archive.",
         )
     if not (0.0 < prob_threshold < 1.0):
         raise HTTPException(status_code=400, detail="prob_threshold must be between 0 and 1.")
@@ -437,7 +450,22 @@ async def analyze(
 
     contents = await file.read()
     if not contents:
-        raise HTTPException(status_code=400, detail="Uploaded NIfTI file is empty.")
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    if is_zip:
+        try:
+            converted = extract_flair_nifti_from_zip(contents, archive_name=filename)
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{filename}': {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if len(converted) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Archive contains multiple patient studies; submit it via POST /api/v1/batch.",
+            )
+        filename = converted[0].filename
+        contents = converted[0].nifti_bytes
 
     job_state = _create_queued_job(
         filename=filename,
@@ -547,6 +575,7 @@ async def submit_batch(
         raise HTTPException(status_code=400, detail="min_lesion_voxels must be >= 1.")
 
     discovered: list[tuple[str, str, bytes]] = []
+    loose_dicom_blobs: list[tuple[str, bytes]] = []
     for upload in files:
         raw_name = upload.filename or "scan.nii.gz"
         lower_name = raw_name.lower()
@@ -556,6 +585,7 @@ async def submit_batch(
 
         if lower_name.endswith(".zip"):
             try:
+                nifti_found = 0
                 with zipfile.ZipFile(io.BytesIO(content)) as zf:
                     candidates: list[tuple[zipfile.ZipInfo, str]] = []
                     subjects_with_pre: set[str] = set()
@@ -580,21 +610,45 @@ async def submit_batch(
                             continue
                         subj_id = extract_subject_id(member_name)
                         discovered.append((subj_id, mp.name, zf.read(info)))
+                        nifti_found += 1
+
+                if nifti_found == 0:
+                    converted = extract_flair_nifti_from_zip(content, archive_name=raw_name)
+                    for conv in converted:
+                        discovered.append((conv.subject_id, conv.filename, conv.nifti_bytes))
             except zipfile.BadZipFile as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{raw_name}': {exc}") from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         elif lower_name.endswith(".nii.gz") or lower_name.endswith(".nii"):
             if len(files) > 1 and not is_valid_flair_filename(raw_name):
                 continue
             subj_id = extract_subject_id(raw_name)
             discovered.append((subj_id, Path(raw_name).name, content))
+        elif is_dicom_filename(raw_name) or is_dicom_bytes(content):
+            loose_dicom_blobs.append((raw_name, content))
         else:
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported file '{raw_name}'. Upload .nii, .nii.gz, or .zip archives.",
+                detail=f"Unsupported file '{raw_name}'. Upload .nii, .nii.gz, .dcm/.dicom slices, or .zip archives.",
             )
 
+    if loose_dicom_blobs:
+        try:
+            converted_loose = convert_dicom_blobs_to_nifti(
+                loose_dicom_blobs,
+                archive_label=Path(loose_dicom_blobs[0][0]).name,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        for conv in converted_loose:
+            discovered.append((conv.subject_id, conv.filename, conv.nifti_bytes))
+
     if not discovered:
-        raise HTTPException(status_code=400, detail="No valid .nii or .nii.gz volumes found in uploaded files.")
+        raise HTTPException(
+            status_code=400,
+            detail="No valid NIfTI (.nii/.nii.gz) or 3D T2-FLAIR DICOM volumes found in uploaded files.",
+        )
 
     # Disambiguate colliding subject IDs cleanly
     seen_counts: dict[str, int] = {}

@@ -12,6 +12,7 @@ import torch
 from monai.data import CacheDataset, DataLoader, Dataset, list_data_collate
 from monai.transforms import (
     Compose,
+    CopyItemsd,
     CropForegroundd,
     EnsureChannelFirstd,
     EnsureTyped,
@@ -177,21 +178,71 @@ def _binarize_label(wmh_value: int) -> BinarizeLabel:
     return BinarizeLabel(wmh_value)
 
 
-def _deterministic_transforms(cfg: dict, keys: tuple[str, ...], with_label: bool) -> list:
-    """Load -> channel-first -> RAS -> 1 mm isotropic resampling."""
+class ClipNonZeroPercentiles:
+    """Winsorize non-zero intensities to ``[lower, upper]`` percentiles per volume.
+
+    Stabilizes z-score normalization against scanner-specific hyperintense outliers
+    such as unstripped scalp fat. Picklable for DataLoader worker processes.
+    """
+
+    def __init__(self, lower: float = 1.0, upper: float = 99.5) -> None:
+        self.lower = float(lower)
+        self.upper = float(upper)
+
+    def __call__(self, x: Any) -> Any:
+        is_tensor = isinstance(x, torch.Tensor)
+        arr = x.detach().cpu().numpy() if is_tensor else np.asarray(x, dtype=np.float32)
+        nz_mask = arr > 0
+        if np.any(nz_mask):
+            lo, hi = np.percentile(arr[nz_mask], [self.lower, self.upper])
+            clipped = np.array(arr, dtype=np.float32, copy=True)
+            clipped[nz_mask] = np.clip(arr[nz_mask], lo, hi)
+        else:
+            clipped = np.asarray(arr, dtype=np.float32)
+        if is_tensor:
+            return torch.as_tensor(clipped, dtype=x.dtype, device=x.device)
+        return clipped
+
+
+def _maybe_clip_transforms(cfg: dict) -> list:
+    """Return optional percentile clipping transform (preserves legacy checkpoints without it)."""
+    bounds = cfg.get("data", {}).get("clip_percentiles")
+    if bounds and len(bounds) == 2:
+        return [Lambdad(keys="image", func=ClipNonZeroPercentiles(float(bounds[0]), float(bounds[1])))]
+    return []
+
+
+def _active_keys(cfg: dict, with_label: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(all_keys, interpolation_modes)`` respecting optional ``ignore_label_value``."""
+    if not with_label:
+        return ("image",), ("bilinear",)
+    if cfg.get("data", {}).get("ignore_label_value") is not None:
+        return ("image", "label", "ignore_mask"), ("bilinear", "nearest", "nearest")
+    return KEYS, ("bilinear", "nearest")
+
+
+def _deterministic_transforms(cfg: dict, with_label: bool) -> tuple[list, tuple[str, ...], tuple[str, ...]]:
+    """Load -> channel-first -> optional ignore mask -> RAS -> 1 mm isotropic resampling."""
     data_cfg = cfg["data"]
+    load_keys = KEYS if with_label else ("image",)
+    all_keys, modes = _active_keys(cfg, with_label)
+    ignore_val = data_cfg.get("ignore_label_value")
+
     transforms: list = [
-        LoadImaged(keys=keys, image_only=True),
-        EnsureChannelFirstd(keys=keys),
+        LoadImaged(keys=load_keys, image_only=True),
+        EnsureChannelFirstd(keys=load_keys),
     ]
     if with_label:
+        if ignore_val is not None:
+            transforms.append(CopyItemsd(keys="label", times=1, names="ignore_mask"))
+            transforms.append(Lambdad(keys="ignore_mask", func=_binarize_label(int(ignore_val))))
         transforms.append(Lambdad(keys="label", func=_binarize_label(int(data_cfg["wmh_label_value"]))))
-    modes = ("bilinear", "nearest") if with_label else ("bilinear",)
+
     transforms += [
-        Orientationd(keys=keys, axcodes=data_cfg["orientation"], labels=(("L", "R"), ("P", "A"), ("I", "S"))),
-        Spacingd(keys=keys, pixdim=data_cfg["target_spacing"], mode=modes),
+        Orientationd(keys=all_keys, axcodes=data_cfg["orientation"], labels=(("L", "R"), ("P", "A"), ("I", "S"))),
+        Spacingd(keys=all_keys, pixdim=data_cfg["target_spacing"], mode=modes),
     ]
-    return transforms
+    return transforms, all_keys, modes
 
 
 def get_train_transforms(cfg: dict) -> Compose:
@@ -202,16 +253,17 @@ def get_train_transforms(cfg: dict) -> Compose:
     pos, neg = aug["pos_neg_ratio"]
     angle = float(np.deg2rad(aug["rotate_range_deg"]))
 
-    transforms = _deterministic_transforms(cfg, KEYS, with_label=True)
+    transforms, all_keys, modes = _deterministic_transforms(cfg, with_label=True)
     transforms += [
         # Crop the empty field of view around the head (computed on raw intensities > 0).
-        CropForegroundd(keys=KEYS, source_key="image", margin=4, allow_smaller=True),
+        CropForegroundd(keys=all_keys, source_key="image", margin=4, allow_smaller=True),
+        *_maybe_clip_transforms(cfg),
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
         # Guarantee every volume is at least one patch large.
-        SpatialPadd(keys=KEYS, spatial_size=patch),
+        SpatialPadd(keys=all_keys, spatial_size=patch),
         # Class-balanced sampling: 2 patches centred on lesions for every background patch.
         RandCropByPosNegLabeld(
-            keys=KEYS,
+            keys=all_keys,
             label_key="label",
             spatial_size=patch,
             pos=pos,
@@ -219,41 +271,43 @@ def get_train_transforms(cfg: dict) -> Compose:
             num_samples=run["num_samples"],
             allow_smaller=False,
         ),
-        RandFlipd(keys=KEYS, prob=aug["flip_prob"], spatial_axis=0),
-        RandFlipd(keys=KEYS, prob=aug["flip_prob"], spatial_axis=1),
-        RandFlipd(keys=KEYS, prob=aug["flip_prob"], spatial_axis=2),
-        RandRotate90d(keys=KEYS, prob=aug["rotate90_prob"], max_k=3, spatial_axes=(0, 1)),
+        RandFlipd(keys=all_keys, prob=aug["flip_prob"], spatial_axis=0),
+        RandFlipd(keys=all_keys, prob=aug["flip_prob"], spatial_axis=1),
+        RandFlipd(keys=all_keys, prob=aug["flip_prob"], spatial_axis=2),
+        RandRotate90d(keys=all_keys, prob=aug["rotate90_prob"], max_k=3, spatial_axes=(0, 1)),
         RandRotated(
-            keys=KEYS,
+            keys=all_keys,
             range_x=angle,
             range_y=angle,
             range_z=angle,
             prob=aug["rotate_prob"],
-            mode=("bilinear", "nearest"),
+            mode=modes,
             padding_mode="zeros",
             keep_size=True,
         ),
         RandScaleIntensityd(keys="image", factors=aug["intensity_factor"], prob=aug["intensity_scale_prob"]),
         RandShiftIntensityd(keys="image", offsets=aug["intensity_factor"], prob=aug["intensity_shift_prob"]),
-        EnsureTyped(keys=KEYS, track_meta=False),
+        EnsureTyped(keys=all_keys, track_meta=False),
     ]
     return Compose(transforms)
 
 
 def get_val_transforms(cfg: dict) -> Compose:
     """Validation pipeline: deterministic preprocessing on the whole volume."""
-    transforms = _deterministic_transforms(cfg, KEYS, with_label=True)
+    transforms, all_keys, _ = _deterministic_transforms(cfg, with_label=True)
     transforms += [
+        *_maybe_clip_transforms(cfg),
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
-        EnsureTyped(keys=KEYS, track_meta=False),
+        EnsureTyped(keys=all_keys, track_meta=False),
     ]
     return Compose(transforms)
 
 
 def get_inference_transforms(cfg: dict) -> Compose:
     """Inference pipeline (image only). Keeps metadata so it can be inverted."""
-    transforms = _deterministic_transforms(cfg, ("image",), with_label=False)
+    transforms, _, _ = _deterministic_transforms(cfg, with_label=False)
     transforms += [
+        *_maybe_clip_transforms(cfg),
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
         EnsureTyped(keys="image"),
     ]

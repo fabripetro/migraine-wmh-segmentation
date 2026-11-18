@@ -24,6 +24,11 @@ data:
   # Voxel value that identifies a WMH in the label map. Every other non-zero
   # value is mapped to background (WMH Challenge uses 2 = "other pathology").
   wmh_label_value: 1
+  # Optional label value excluded from training loss and validation Dice (e.g.
+  # WMH Challenge label 2 = non-WMH stroke/pathology lesions).
+  ignore_label_value: 2
+  # Non-zero intensity percentile window applied before per-volume z-score normalization.
+  clip_percentiles: [1.0, 99.5]
   # Fraction of subjects held out for validation (at least 1 subject).
   val_fraction: 0.34
   # Target isotropic resolution in mm (applied with MONAI Spacingd).
@@ -75,7 +80,7 @@ training:
   val_interval: 1              # run validation every N epochs
   amp: true                    # mixed precision (ignored on CPU)
   lambda_dice: 1.0             # DiceFocalLoss weights
-  lambda_focal: 1.0
+  lambda_focal: 2.0
   include_background: false   # Dice/Focal computed on the lesion channel only (stronger signal for tiny lesions)
   squared_pred: true
   output_dir: checkpoints

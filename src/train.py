@@ -96,10 +96,20 @@ def train_one_epoch(model, loader, optimizer, loss_fn, scaler, device, use_amp, 
     for batch in pbar:
         images = batch["image"].to(device, non_blocking=True)
         labels = batch["label"].to(device, non_blocking=True)
+        ignore_mask = batch.get("ignore_mask")
+        if ignore_mask is not None:
+            ignore_mask = ignore_mask.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             logits = model(images)
-            loss = loss_fn(logits, labels)
+            if ignore_mask is not None and bool((ignore_mask > 0).any()):
+                valid = (ignore_mask <= 0)
+                clamp_vals = torch.full_like(logits, -20.0)
+                clamp_vals[:, 0] = 20.0
+                logits_for_loss = torch.where(valid.expand_as(logits), logits, clamp_vals)
+            else:
+                logits_for_loss = logits
+            loss = loss_fn(logits_for_loss, labels)
         # GradScaler prevents fp16 gradient underflow; it is a no-op when disabled.
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
@@ -128,6 +138,11 @@ def validate(model, loader, device, use_amp, roi_size, sw_batch_size, overlap, s
             )
         preds = [post_pred(p) for p in decollate_batch(logits.float())]
         gts = [post_label(g) for g in decollate_batch(labels)]
+        ignore_mask = batch.get("ignore_mask")
+        if ignore_mask is not None:
+            valid_list = [(im <= 0).to(logits.device) for im in decollate_batch(ignore_mask)]
+            preds = [p * v for p, v in zip(preds, valid_list)]
+            gts = [g * v for g, v in zip(gts, valid_list)]
         dice_metric(y_pred=preds, y=gts)
     score = dice_metric.aggregate().item()
     dice_metric.reset()
