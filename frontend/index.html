@@ -37,10 +37,10 @@
     onerror="this.onerror=null;this.src='https://unpkg.com/@niivue/niivue@0.46.0/dist/niivue.umd.js';"
   ></script>
 </head>
-<body class="min-h-screen lg:h-screen lg:overflow-hidden bg-[#09090b] text-zinc-100 antialiased flex flex-col">
+<body class="min-h-screen overflow-y-auto bg-[#09090b] text-zinc-100 antialiased flex flex-col">
 
   <!-- Slim 48px PACS Topbar -->
-  <header class="h-12 shrink-0 border-b border-[#27272a] bg-[#09090b] px-4 flex items-center justify-between gap-3 z-30">
+  <header class="h-12 sticky top-0 shrink-0 border-b border-[#27272a] bg-[#09090b]/95 backdrop-blur px-4 flex items-center justify-between gap-3 z-30">
     <div class="flex items-center gap-3 min-w-0">
       <div class="h-7 w-7 rounded-md bg-[#111114] border border-[#27272a] flex items-center justify-center text-[#06b6d4] shrink-0">
         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
@@ -106,10 +106,10 @@
   </header>
 
   <!-- Main Workstation Grid -->
-  <main class="flex-1 flex flex-col lg:flex-row min-h-0 lg:overflow-hidden">
+  <main class="flex-1 flex flex-col lg:flex-row min-h-0">
 
-    <!-- Compact 300px Left Sidebar -->
-    <aside class="w-full lg:w-[300px] shrink-0 bg-[#111114] border-b lg:border-b-0 lg:border-r border-[#27272a] p-3.5 flex flex-col justify-between gap-3.5 lg:overflow-y-auto">
+    <!-- Compact 300px Left Sidebar (sticky on desktop while scrolling lesions) -->
+    <aside class="w-full lg:w-[300px] shrink-0 bg-[#111114] border-b lg:border-b-0 lg:border-r border-[#27272a] p-3.5 flex flex-col justify-between gap-3.5 lg:sticky lg:top-12 lg:h-[calc(100vh-3rem)] lg:overflow-y-auto">
 
       <!-- Block 1: Input & Parameters -->
       <section class="space-y-2.5">
@@ -251,7 +251,7 @@
     </aside>
 
     <!-- Main Diagnostic Area -->
-    <section class="flex-1 flex flex-col min-w-0 min-h-0 bg-[#09090b] p-3.5 gap-3 lg:overflow-hidden">
+    <section class="flex-1 flex flex-col min-w-0 bg-[#09090b] p-3.5 pb-8 gap-3">
 
       <!-- Backend Validation / Error Alert Banner -->
       <div id="error-alert" role="alert" class="hidden shrink-0 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-200">
@@ -305,8 +305,8 @@
         </div>
       </div>
 
-      <!-- Dominant WebGL Viewport (>= 65% height) -->
-      <div class="flex-1 min-h-[380px] lg:min-h-[65%] flex flex-col bg-[#111114] border border-[#27272a] rounded-lg overflow-hidden">
+      <!-- Dominant WebGL Viewport (keeps comfortable height when lesion table opens) -->
+      <div class="h-[64vh] min-h-[460px] max-h-[760px] shrink-0 flex flex-col bg-[#111114] border border-[#27272a] rounded-lg overflow-hidden">
         <div class="h-8 shrink-0 px-3 border-b border-[#27272a] flex items-center justify-between text-[11px]">
           <div class="flex items-center gap-2 text-zinc-400">
             <span class="h-1.5 w-1.5 rounded-full bg-[#06b6d4]"></span>
@@ -364,7 +364,7 @@
           </svg>
         </button>
 
-        <div id="inventory-panel-body" class="hidden border-t border-[#27272a] max-h-44 overflow-y-auto">
+        <div id="inventory-panel-body" class="hidden border-t border-[#27272a] max-h-[420px] overflow-y-auto">
           <table class="w-full text-left text-xs">
             <thead class="bg-[#09090b] text-zinc-500 uppercase tracking-wider text-[10px] sticky top-0 z-10 border-b border-[#27272a]">
               <tr>

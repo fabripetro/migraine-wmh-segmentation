@@ -32,8 +32,8 @@ pre,
 
 /* Minimal dark scrollbars */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -105,7 +105,8 @@ input[type="checkbox"].qc-checkbox {
   position: relative;
   width: 100%;
   flex: 1 1 auto;
-  min-height: 360px;
+  height: 100%;
+  min-height: 420px;
   background-color: #09090b;
   overflow: hidden;
 }
