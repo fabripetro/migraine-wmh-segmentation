@@ -72,12 +72,29 @@ def compute_burden_level(
 
 
 def validate_flair_volume(nii: nib.Nifti1Image) -> None:
-    """Reject binary/discrete label masks passed instead of a continuous T2-FLAIR MRI scan."""
-    raw = np.asarray(nii.dataobj)
-    if len(np.unique(raw[::4, ::4, ::4])) < 10 and len(np.unique(raw)) < 10:
+    """Reject non-3D, non-finite, or discrete/binary label masks passed instead of a T2-FLAIR scan."""
+    raw = np.squeeze(np.asarray(nii.dataobj))
+    if raw.ndim != 3:
         raise ValueError(
-            "Invalid input: uploaded file appears to be a binary mask rather than a T2-FLAIR MRI scan."
+            f"Invalid input: expected a 3D T2-FLAIR volume, got {raw.ndim}D shape {nii.shape}."
         )
+    if not np.all(np.isfinite(raw)):
+        raise ValueError("Invalid input: volume contains NaN or Inf values.")
+
+    sample = raw[::4, ::4, ::4]
+    if len(np.unique(sample)) < 15 and len(np.unique(raw)) < 15:
+        raise ValueError(
+            "Invalid input: uploaded file appears to be a binary/discrete mask rather than a T2-FLAIR MRI scan."
+        )
+    if bool(np.all(np.equal(np.mod(sample, 1), 0))):
+        if (
+            float(np.mean(raw == 0)) > 0.85
+            and float(np.max(raw)) <= 500.0
+            and bool(np.all(np.equal(np.mod(raw, 1), 0)))
+        ):
+            raise ValueError(
+                "Invalid input: uploaded file appears to be a discrete label mask rather than a T2-FLAIR MRI scan."
+            )
 
 
 def save_mask(
@@ -102,47 +119,101 @@ def save_mask(
     nib.save(img, str(out_path))
 
 
-def compute_morphological_brain_mask(vol: np.ndarray) -> np.ndarray:
-    """Estimate 3D intracranial brain parenchyma mask using scipy.ndimage morphology."""
+def compute_morphological_brain_mask(vol: np.ndarray, affine: np.ndarray | None = None) -> np.ndarray:
+    """Estimate 3D intracranial brain parenchyma mask using p85-clipped Otsu and spacing-aware morphology."""
     data = np.asarray(vol, dtype=np.float32)
     if data.ndim > 3:
         data = np.squeeze(data)[..., 0] if np.squeeze(data).ndim > 3 else np.squeeze(data)
 
-    pos = data > 0
-    if not np.any(pos):
+    pos_mask = data > 0
+    pos = data[pos_mask]
+    if pos.size == 0:
         return np.ones(data.shape[:3], dtype=bool)
 
-    p10 = float(np.percentile(data[pos], 10))
-    fg = data > p10
-    if not np.any(fg):
-        fg = pos
+    # Clip at p85 so bright subcutaneous fat/scalp tails do not pull Otsu above brain parenchyma
+    p85 = float(np.percentile(pos, 85))
+    clipped = np.clip(pos, 0.0, max(p85, 1e-3))
+    hist, bin_edges = np.histogram(clipped, bins=256)
+    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w1 = np.cumsum(hist).astype(np.float64)
+    w2 = np.cumsum(hist[::-1])[::-1].astype(np.float64)
+    m1 = np.cumsum(hist * bin_centers) / np.maximum(w1, 1.0)
+    m2 = (np.cumsum((hist * bin_centers)[::-1]) / np.maximum(w2[::-1], 1.0))[::-1]
+    var_between = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    if np.any(var_between > 0):
+        otsu = float(bin_centers[int(np.argmax(var_between))])
+    else:
+        otsu = float(np.median(clipped))
 
-    opened = ndi.binary_opening(fg, iterations=1)
-    if not np.any(opened):
-        opened = fg
+    fg = data > (0.75 * otsu)
+    if not np.any(fg):
+        fg = pos_mask
+
+    if affine is not None:
+        rot = np.asarray(affine, dtype=np.float64)[:3, :3]
+        zooms = np.linalg.norm(rot, axis=0)
+    else:
+        rot = None
+        zooms = np.ones(3, dtype=np.float64)
+
+    rx = max(1, int(round(2.2 / max(zooms[0], 0.5))))
+    ry = max(1, int(round(2.2 / max(zooms[1], 0.5))))
+    rz = 0 if zooms[2] >= 2.0 else max(1, int(round(1.5 / max(zooms[2], 0.5))))
+    gx, gy, gz = np.ogrid[-rx : rx + 1, -ry : ry + 1, -rz : rz + 1]
+    selem = (
+        (gx / max(rx, 1)) ** 2
+        + (gy / max(ry, 1)) ** 2
+        + (0.0 if rz == 0 else (gz / max(rz, 1)) ** 2)
+    ) <= 1.0
+
+    eroded = ndi.binary_erosion(fg, structure=selem, iterations=2)
+    if not np.any(eroded):
+        eroded = fg
 
     comp, n_comp = cc3d.connected_components(
-        np.ascontiguousarray(opened, dtype=np.uint8),
+        np.ascontiguousarray(eroded, dtype=np.uint8),
         connectivity=6,
         return_N=True,
     )
     if n_comp > 0:
         counts = np.bincount(comp.ravel(), minlength=n_comp + 1)[1:]
-        largest_id = int(np.argmax(counts)) + 1
-        largest = comp == largest_id
+        largest = comp == (int(np.argmax(counts)) + 1)
     else:
-        largest = opened
+        largest = eroded
 
-    closed = ndi.binary_closing(largest, iterations=2)
+    dilated = ndi.binary_dilation(largest, structure=selem, iterations=2)
+    closed = ndi.binary_closing(dilated, structure=selem, iterations=3)
     filled = ndi.binary_fill_holes(closed)
+    for z in range(filled.shape[2]):
+        filled[:, :, z] = ndi.binary_fill_holes(filled[:, :, z])
+    filled = ndi.binary_fill_holes(filled)
+
     if not np.any(filled):
-        return pos
+        return pos_mask
+
+    if rot is not None:
+        com_raw = ndi.center_of_mass(filled)
+        if any(np.isnan(c) for c in com_raw):
+            com_vox = np.array(filled.shape[:3], dtype=np.float64) / 2.0
+        else:
+            com_vox = np.asarray(com_raw, dtype=np.float64)
+        sx, sy, sz = filled.shape[:3]
+        ii, jj, kk = np.ogrid[:sx, :sy, :sz]
+        di, dj, dk = ii - com_vox[0], jj - com_vox[1], kk - com_vox[2]
+        dx = rot[0, 0] * di + rot[0, 1] * dj + rot[0, 2] * dk
+        dy = rot[1, 0] * di + rot[1, 1] * dj + rot[1, 2] * dk
+        dz = rot[2, 0] * di + rot[2, 1] * dj + rot[2, 2] * dk
+        cranial_vault = ((dx / 72.0) ** 2 + (dy / 88.0) ** 2 + ((dz - 4.0) / 66.0) ** 2) <= 1.0
+        brain_mask = filled & cranial_vault
+        if np.any(brain_mask):
+            return np.asarray(brain_mask, dtype=bool)
+
     return np.asarray(filled, dtype=bool)
 
 
 def _run_hdbet_cli(input_nii_gz: Path, output_prefix: Path, device_str: str) -> Path | None:
     """Invoke hd-bet CLI in fast non-TTA mode if installed and weights are available."""
-    hd_bet_bin = shutil.which("hd-bet")
+    hd_bet_bin = shutil.which("hd-bet") or shutil.which("hd-bet", path=str(Path(sys.executable).parent))
     if hd_bet_bin is None:
         return None
 
@@ -246,7 +317,7 @@ def extract_brain_mask(
             logger.warning("HD-BET execution failed (%s); falling back to morphological estimation.", exc)
 
     if brain_mask is None:
-        brain_mask = compute_morphological_brain_mask(vol)
+        brain_mask = compute_morphological_brain_mask(vol, nii.affine)
         if use_hdbet:
             method = "morphological_fallback"
 
@@ -274,30 +345,48 @@ def segment_ventricles(
     dk = kk - float(com_vox[2])
 
     rot = np.asarray(affine, dtype=np.float64)[:3, :3]
+    zooms = np.linalg.norm(rot, axis=0)
+    vv = voxel_volume_from_affine(affine)
     dx = rot[0, 0] * di + rot[0, 1] * dj + rot[0, 2] * dk
     dy = rot[1, 0] * di + rot[1, 1] * dj + rot[1, 2] * dk
     dz = rot[2, 0] * di + rot[2, 1] * dj + rot[2, 2] * dk
 
-    eroded = ndi.binary_erosion(brain_mask, iterations=4)
-    if not np.any(eroded):
-        eroded = brain_mask
+    dist_to_surface_mm = ndi.distance_transform_edt(brain_mask, sampling=zooms)
+    deep_interior = dist_to_surface_mm >= 12.0
+    central_roi = (
+        (np.abs(dx) <= 28.0)
+        & (dy >= -40.0)
+        & (dy <= 35.0)
+        & (dz >= -12.0)
+        & (dz <= 28.0)
+        & deep_interior
+    )
 
-    central_roi = (np.abs(dx) <= 35.0) & (np.abs(dy) <= 45.0) & (np.abs(dz) <= 30.0) & eroded
-
-    brain_vals = data[brain_mask & (data > 0)]
-    if brain_vals.size == 0:
-        brain_vals = data[brain_mask]
-
+    pos_brain = data[brain_mask & (data > 0)]
     vent = np.zeros_like(brain_mask, dtype=bool)
-    if brain_vals.size > 0 and np.any(central_roi):
-        p20 = float(np.percentile(brain_vals, 20))
-        cand = central_roi & (data <= p20)
-        opened = ndi.binary_opening(cand, iterations=1)
-        vent = opened if np.sum(opened) >= 20 else cand
+    if pos_brain.size > 0 and np.any(central_roi):
+        p30 = float(np.percentile(pos_brain, 30))
+        parenchyma_vals = pos_brain[pos_brain >= p30]
+        med = float(np.median(parenchyma_vals)) if parenchyma_vals.size > 0 else float(np.median(pos_brain))
+        csf_thresh = 0.55 * med
+        vent = central_roi & (data <= csf_thresh)
+        vcomp, nv = cc3d.connected_components(
+            np.ascontiguousarray(vent, dtype=np.uint8),
+            connectivity=26,
+            return_N=True,
+        )
+        if nv > 0:
+            vcounts = np.bincount(vcomp.ravel(), minlength=nv + 1)[1:]
+            keep = np.where(vcounts >= max(5, int(0.05 * vcounts.max())))[0] + 1
+            vent = np.isin(vcomp, keep)
 
-    if np.sum(vent) < 20:
-        # Synthetic scans without prominent dark ventricular CSF fall back to a central ventricular core.
-        vent = ((dx / 8.0) ** 2 + (dy / 18.0) ** 2 + (dz / 8.0) ** 2) <= 1.0
+    if np.sum(vent) * vv < 1000.0:
+        # Fallback to bilateral ventricular cores if CSF contrast is weak or synthetic.
+        vent = (
+            (((np.abs(dx) - 9.0) / 8.0) ** 2 + (dy / 22.0) ** 2 + (dz / 10.0) ** 2) <= 1.0
+        ) & brain_mask
+        if not np.any(vent):
+            vent = (((np.abs(dx) - 9.0) / 8.0) ** 2 + (dy / 22.0) ** 2 + (dz / 10.0) ** 2) <= 1.0
 
     return np.asarray(vent, dtype=bool)
 
@@ -320,8 +409,18 @@ def _summarize_lesions(
 
     pwmh_mm3 = sum(float(item["volume_mm3"]) for item in active if item.get("location") == "PWMH")
     dwmh_mm3 = sum(float(item["volume_mm3"]) for item in active if item.get("location") == "DWMH")
-    left_mm3 = sum(float(item["volume_mm3"]) for item in active if item.get("hemisphere") == "Left")
-    right_mm3 = sum(float(item["volume_mm3"]) for item in active if item.get("hemisphere") == "Right")
+    left_mm3 = sum(
+        float(item["left_volume_mm3"])
+        if item.get("left_volume_mm3") is not None
+        else (float(item["volume_mm3"]) if item.get("hemisphere") == "Left" else 0.0)
+        for item in active
+    )
+    right_mm3 = sum(
+        float(item["right_volume_mm3"])
+        if item.get("right_volume_mm3") is not None
+        else (float(item["volume_mm3"]) if item.get("hemisphere") == "Right" else 0.0)
+        for item in active
+    )
 
     left_ml = left_mm3 / 1000.0
     right_ml = right_mm3 / 1000.0
@@ -426,6 +525,9 @@ class WMHInferenceEngine:
             if mode is not None or "run" not in self.cfg:
                 self.cfg["run"] = {**load_config(config_path, mode=mode or "debug")["run"]}
 
+        if self.device.type == "cpu":
+            self.cfg["run"]["sw_batch_size"] = 1
+
         self.model = build_model(self.cfg["model"]).to(self.device)
         self.model.load_state_dict(ckpt["model_state_dict"])
         self.model.eval()
@@ -446,10 +548,22 @@ class WMHInferenceEngine:
             nearest_interp=False,
             to_tensor=True,
         )
+        self.post_nearest = Invertd(
+            keys="pred",
+            transform=self.pre,
+            orig_keys="image",
+            nearest_interp=True,
+            to_tensor=True,
+        )
         self.use_amp = bool(self.cfg["training"].get("amp", True)) and self.device.type == "cuda"
 
     @torch.no_grad()
-    def predict_probability(self, input_path: str | Path, _validate: bool = True) -> np.ndarray:
+    def predict_probability(
+        self,
+        input_path: str | Path,
+        _validate: bool = True,
+        tta: bool | None = None,
+    ) -> np.ndarray:
         """Return the voxel-wise WMH probability map on the ORIGINAL image grid."""
         input_path = Path(input_path)
         if not input_path.exists():
@@ -461,6 +575,12 @@ class WMHInferenceEngine:
             data = self.pre({"image": str(input_path)})
             x = data["image"].unsqueeze(0).to(self.device)
             icfg = self.cfg["inference"]
+            use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
+            roi_size = tuple(self.cfg["run"]["patch_size"])
+            sw_batch_size = int(self.cfg["run"]["sw_batch_size"])
+            sw_overlap = float(icfg["sw_overlap"])
+            sw_mode = icfg["sw_mode"]
+
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=torch.float16,
@@ -468,17 +588,40 @@ class WMHInferenceEngine:
             ):
                 logits = sliding_window_inference(
                     x,
-                    roi_size=tuple(self.cfg["run"]["patch_size"]),
-                    sw_batch_size=int(self.cfg["run"]["sw_batch_size"]),
+                    roi_size=roi_size,
+                    sw_batch_size=sw_batch_size,
                     predictor=self.model,
-                    overlap=float(icfg["sw_overlap"]),
-                    mode=icfg["sw_mode"],
+                    overlap=sw_overlap,
+                    mode=sw_mode,
                 )
-            probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
+                probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
+
+                if use_tta:
+                    x_flip = torch.flip(x, dims=[2])
+                    logits_flip = sliding_window_inference(
+                        x_flip,
+                        roi_size=roi_size,
+                        sw_batch_size=sw_batch_size,
+                        predictor=self.model,
+                        overlap=sw_overlap,
+                        mode=sw_mode,
+                    )
+                    probs_flip = (
+                        torch.flip(torch.softmax(logits_flip.float(), dim=1), dims=[2])[0]
+                        .cpu()
+                        .as_subclass(torch.Tensor)
+                    )
+                    probs = 0.5 * (probs + probs_flip)
+
             data["image"] = data["image"].cpu()
-            data["pred"] = MetaTensor(probs)
-            inverted = self.post(data)["pred"]
-            return np.asarray(inverted.detach().cpu().numpy()[1], dtype=np.float32)
+            data_lin = dict(data)
+            data_lin["pred"] = MetaTensor(probs.clone())
+            inv_linear = np.asarray(self.post(data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+
+            data_near = dict(data)
+            data_near["pred"] = MetaTensor(probs.clone())
+            inv_nearest = np.asarray(self.post_nearest(data_near)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+            return np.asarray(0.5 * inv_linear + 0.5 * inv_nearest, dtype=np.float32)
 
     def predict(
         self,
@@ -489,6 +632,7 @@ class WMHInferenceEngine:
         skull_strip: bool = False,
         output_labels_path: str | Path | None = None,
         output_brain_mask_path: str | Path | None = None,
+        tta: bool | None = None,
     ) -> dict[str, Any]:
         """Run 3D WMH segmentation, save masks, and return quantitative & anatomical biomarkers."""
         t0 = time.perf_counter()
@@ -516,29 +660,28 @@ class WMHInferenceEngine:
         brain_volume_mm3 = max(float(np.sum(brain_mask)) * voxel_vol, voxel_vol)
         brain_volume_ml = brain_volume_mm3 / 1000.0
 
-        # 2. Sliding-window inference (skull-stripped volume if skull_strip=True)
-        if skull_strip:
-            with tempfile.TemporaryDirectory(prefix="wmh_strip_") as tmpdir:
-                stripped_path = Path(tmpdir) / "stripped.nii.gz"
-                stripped_arr = raw_vol * brain_mask.astype(raw_vol.dtype)
-                save_mask(stripped_arr, nii, stripped_path, dtype=np.float32)
-                prob = self.predict_probability(stripped_path, _validate=False)
-        else:
-            prob = self.predict_probability(in_path, _validate=False)
+        # 2. Sliding-window inference on native volume (matching training intensity normalization)
+        prob = self.predict_probability(in_path, _validate=False, tta=tta)
 
         if prob.shape != nii.shape[:3]:
             raise RuntimeError(
                 f"Inverted prediction shape {prob.shape} != original image shape {nii.shape[:3]}"
             )
 
-        # 3. Thresholding & 3D Connected Components
+        # Enforce intracranial parenchymal mask to eliminate peripheral scalp/neck false positives
+        prob = prob * brain_mask.astype(np.float32)
+
+        # 3. Thresholding & Physical-Volume-Aware 3D Connected Components
         icfg = self.cfg["inference"]
         connectivity = int(icfg.get("connectivity", 26))
-        min_vox = max(1, int(min_lesion_voxels))
+        raw_min_vox = max(1, int(min_lesion_voxels))
+        if raw_min_vox == 3 and voxel_vol >= 2.5:
+            min_vox = max(1, int(np.ceil(4.5 / voxel_vol)))
+        else:
+            min_vox = raw_min_vox
 
         binary = np.ascontiguousarray(prob >= float(prob_threshold)).astype(np.uint8)
-        if skull_strip:
-            binary[~brain_mask] = 0
+        binary[~brain_mask] = 0
 
         if min_vox > 1:
             cleaned = cc3d.dust(
@@ -550,6 +693,7 @@ class WMHInferenceEngine:
         else:
             cleaned = binary
         cleaned = np.ascontiguousarray(cleaned > 0, dtype=np.uint8)
+        ref_img = nii
 
         labels, n_lesions = cc3d.connected_components(
             cleaned,
@@ -563,27 +707,45 @@ class WMHInferenceEngine:
             com_vox = np.array(brain_mask.shape[:3], dtype=np.float64) / 2.0
         else:
             com_vox = np.asarray(com_raw, dtype=np.float64)
-        brain_com_mm = affine[:3, :3] @ com_vox + affine[:3, 3]
+        brain_com_mm = nib.affines.apply_affine(ref_img.affine, com_vox)
         x_mid = float(brain_com_mm[0])
 
-        ventricle_mask = segment_ventricles(raw_vol, brain_mask, affine, com_vox)
+        ventricle_mask = segment_ventricles(raw_vol, brain_mask, ref_img.affine, com_vox)
         dist_mm = ndi.distance_transform_edt(~ventricle_mask, sampling=voxel_spacing_mm)
 
-        # 5. Per-lesion Extraction & Deterministic ID Relabeling
+        # 5. Per-lesion Extraction & Deterministic ID Relabeling on Native ref_img Grid
         lesions: list[dict[str, Any]] = []
         relabeled = np.zeros_like(labels, dtype=np.int32)
         if n_lesions:
             voxel_counts = np.bincount(labels.ravel(), minlength=n_lesions + 1)[1:]
             volumes = voxel_counts.astype(np.float64) * voxel_vol
             stats = cc3d.statistics(labels)
+            spacing_arr = np.asarray(voxel_spacing_mm, dtype=np.float64)
 
             raw_items: list[dict[str, Any]] = []
             for idx in range(1, n_lesions + 1):
                 comp_mask = labels == idx
-                centroid_vox = np.asarray(stats["centroids"][idx], dtype=np.float64)
-                centroid_mm = affine[:3, :3] @ centroid_vox + affine[:3, 3]
-                x_mm = float(centroid_mm[0])
-                dx = x_mm - x_mid
+                com = np.asarray(stats["centroids"][idx], dtype=np.float64)
+                comp_coords = np.argwhere(comp_mask)
+                if comp_coords.size > 0:
+                    scaled_diff = (comp_coords - com) * spacing_arr
+                    nearest_idx = int(np.argmin(np.sum(scaled_diff ** 2, axis=1)))
+                    centroid_vox = comp_coords[nearest_idx].astype(np.float64)
+                    comp_x_mm = (
+                        ref_img.affine[0, 0] * comp_coords[:, 0]
+                        + ref_img.affine[0, 1] * comp_coords[:, 1]
+                        + ref_img.affine[0, 2] * comp_coords[:, 2]
+                        + ref_img.affine[0, 3]
+                    )
+                    left_vox = int(np.sum(comp_x_mm < x_mid))
+                    right_vox = int(len(comp_coords) - left_vox)
+                else:
+                    centroid_vox = com
+                    left_vox = 0
+                    right_vox = 0
+
+                com_ras_mm = nib.affines.apply_affine(ref_img.affine, com)
+                dx = float(com_ras_mm[0]) - x_mid
                 if abs(dx) <= 2.0:
                     hemisphere = "Midline"
                 elif dx < -2.0:
@@ -591,18 +753,25 @@ class WMHInferenceEngine:
                 else:
                     hemisphere = "Right"
 
+                centroid_ras_mm = nib.affines.apply_affine(ref_img.affine, centroid_vox)
                 min_vent_dist = float(dist_mm[comp_mask].min())
                 location = "PWMH" if min_vent_dist <= 10.0 else "DWMH"
+                ras_rounded = [round(float(c), 2) for c in centroid_ras_mm]
+                vox_rounded = [round(float(c), 2) for c in centroid_vox]
 
                 raw_items.append(
                     {
                         "orig_id": int(idx),
                         "voxels": int(voxel_counts[idx - 1]),
                         "volume_mm3": round(float(volumes[idx - 1]), 3),
-                        "centroid_mm": [round(float(c), 2) for c in centroid_mm],
+                        "centroid_mm": ras_rounded,
+                        "centroid_ras_mm": ras_rounded,
+                        "centroid_vox": vox_rounded,
                         "location": location,
                         "hemisphere": hemisphere,
                         "ventricle_dist_mm": round(min_vent_dist, 2),
+                        "left_volume_mm3": round(float(left_vox * voxel_vol), 3),
+                        "right_volume_mm3": round(float(right_vox * voxel_vol), 3),
                         "approved": True,
                     }
                 )
@@ -617,18 +786,22 @@ class WMHInferenceEngine:
                         "voxels": item["voxels"],
                         "volume_mm3": item["volume_mm3"],
                         "centroid_mm": item["centroid_mm"],
+                        "centroid_ras_mm": item["centroid_ras_mm"],
+                        "centroid_vox": item["centroid_vox"],
                         "location": item["location"],
                         "hemisphere": item["hemisphere"],
                         "ventricle_dist_mm": item["ventricle_dist_mm"],
+                        "left_volume_mm3": item["left_volume_mm3"],
+                        "right_volume_mm3": item["right_volume_mm3"],
                         "approved": True,
                     }
                 )
             relabeled = remap[labels]
 
         if output_mask_path is not None:
-            save_mask(cleaned, nii, output_mask_path, dtype=np.uint8)
+            save_mask(cleaned, ref_img, output_mask_path, dtype=np.uint8)
         if output_labels_path is not None:
-            save_mask(relabeled, nii, output_labels_path, dtype=np.int32)
+            save_mask(relabeled, ref_img, output_labels_path, dtype=np.int32)
 
         elapsed = time.perf_counter() - t0
         thresholds = icfg.get("lesion_load_thresholds_mm3")

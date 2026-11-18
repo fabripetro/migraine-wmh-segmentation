@@ -57,65 +57,82 @@ def find_subjects(
     if not data_dir.exists():
         raise FileNotFoundError(f"Data directory not found: {data_dir}")
 
+    # When pointing at a WMH Challenge root containing training/ and test/, restrict discovery to training/.
+    search_root = (data_dir / "training") if (data_dir / "training").is_dir() else data_dir
+
     pairs: list[dict[str, str]] = []
     seen_images: set[str] = set()
 
-    # 1. Automatic recursive walk supporting both synthetic and WMH challenge structures
-    for root, dirs, files in os.walk(data_dir):
-        root_p = Path(root)
-        files_lower = {f.lower(): f for f in files}
-        dirs_lower = {d.lower(): d for d in dirs}
-
-        # Case 1: Synthetic layout (flair.nii.gz + label.nii.gz in same folder)
-        if "label.nii.gz" in files_lower:
-            lbl_p = root_p / files_lower["label.nii.gz"]
-            img_p = None
-            if "flair.nii.gz" in files_lower:
-                img_p = root_p / files_lower["flair.nii.gz"]
-            elif "flair.nii" in files_lower:
-                img_p = root_p / files_lower["flair.nii"]
-            elif "pre" in dirs_lower:
-                pre_dir = root_p / dirs_lower["pre"]
-                if pre_dir.is_dir():
-                    for f in os.listdir(pre_dir):
-                        if f.lower() in ("flair.nii.gz", "flair.nii"):
-                            img_p = pre_dir / f
-                            break
-
-            if img_p and img_p.is_file() and str(img_p) not in seen_images:
-                pairs.append({"image": str(img_p), "label": str(lbl_p)})
-                seen_images.add(str(img_p))
-
-        # Case 2: WMH Challenge layout (wmh.nii.gz + pre/FLAIR.nii.gz or flair.nii.gz)
-        if "wmh.nii.gz" in files_lower:
-            lbl_p = root_p / files_lower["wmh.nii.gz"]
-            img_p = None
-            if "pre" in dirs_lower:
-                pre_dir = root_p / dirs_lower["pre"]
-                if pre_dir.is_dir():
-                    for f in os.listdir(pre_dir):
-                        if f.lower() in ("flair.nii.gz", "flair.nii"):
-                            img_p = pre_dir / f
-                            break
-            if img_p is None:
-                if "flair.nii.gz" in files_lower:
-                    img_p = root_p / files_lower["flair.nii.gz"]
-                elif "flair.nii" in files_lower:
-                    img_p = root_p / files_lower["flair.nii"]
-
-            if img_p and img_p.is_file() and str(img_p) not in seen_images:
-                pairs.append({"image": str(img_p), "label": str(lbl_p)})
-                seen_images.add(str(img_p))
-
-    # 2. Fallback to image_glob & label_name search if automatic walk found nothing and glob was provided
-    if not pairs and image_glob and label_name:
-        for image_path in sorted(data_dir.rglob(image_glob.lstrip("**/")) if "**/" in image_glob else data_dir.glob(image_glob)):
+    def _match_by_glob() -> None:
+        if not (image_glob and label_name):
+            return
+        pattern = image_glob.lstrip("**/") if "**/" in image_glob else image_glob
+        iterator = search_root.rglob(pattern) if "**/" in image_glob else search_root.glob(pattern)
+        for image_path in sorted(iterator):
             for candidate_dir in (image_path.parent, image_path.parent.parent):
                 label_path = candidate_dir / label_name
                 if label_path.exists() and str(image_path) not in seen_images:
                     pairs.append({"image": str(image_path), "label": str(label_path)})
                     seen_images.add(str(image_path))
                     break
+
+    custom_glob = bool(
+        image_glob and label_name and (image_glob != "**/flair.nii.gz" or label_name != "label.nii.gz")
+    )
+    if custom_glob:
+        _match_by_glob()
+
+    # Automatic recursive walk supporting both synthetic and WMH challenge structures
+    if not pairs:
+        for root, dirs, files in os.walk(search_root):
+            dirs[:] = [d for d in dirs if d != "additional_annotations"]
+            root_p = Path(root)
+            files_lower = {f.lower(): f for f in files}
+            dirs_lower = {d.lower(): d for d in dirs}
+
+            # Case 1: Synthetic layout (flair.nii.gz + label.nii.gz in same folder)
+            if "label.nii.gz" in files_lower:
+                lbl_p = root_p / files_lower["label.nii.gz"]
+                img_p = None
+                if "flair.nii.gz" in files_lower:
+                    img_p = root_p / files_lower["flair.nii.gz"]
+                elif "flair.nii" in files_lower:
+                    img_p = root_p / files_lower["flair.nii"]
+                elif "pre" in dirs_lower:
+                    pre_dir = root_p / dirs_lower["pre"]
+                    if pre_dir.is_dir():
+                        for f in os.listdir(pre_dir):
+                            if f.lower() in ("flair.nii.gz", "flair.nii"):
+                                img_p = pre_dir / f
+                                break
+
+                if img_p and img_p.is_file() and str(img_p) not in seen_images:
+                    pairs.append({"image": str(img_p), "label": str(lbl_p)})
+                    seen_images.add(str(img_p))
+
+            # Case 2: WMH Challenge layout (wmh.nii.gz + pre/FLAIR.nii.gz or flair.nii.gz)
+            if "wmh.nii.gz" in files_lower:
+                lbl_p = root_p / files_lower["wmh.nii.gz"]
+                img_p = None
+                if "pre" in dirs_lower:
+                    pre_dir = root_p / dirs_lower["pre"]
+                    if pre_dir.is_dir():
+                        for f in os.listdir(pre_dir):
+                            if f.lower() in ("flair.nii.gz", "flair.nii"):
+                                img_p = pre_dir / f
+                                break
+                if img_p is None:
+                    if "flair.nii.gz" in files_lower:
+                        img_p = root_p / files_lower["flair.nii.gz"]
+                    elif "flair.nii" in files_lower:
+                        img_p = root_p / files_lower["flair.nii"]
+
+                if img_p and img_p.is_file() and str(img_p) not in seen_images:
+                    pairs.append({"image": str(img_p), "label": str(lbl_p)})
+                    seen_images.add(str(img_p))
+
+    if not pairs and not custom_glob:
+        _match_by_glob()
 
     pairs.sort(key=lambda x: x["image"])
 

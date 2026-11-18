@@ -37,6 +37,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.dataset import get_inference_transforms  # noqa: E402
+from src.inference_engine import (  # noqa: E402
+    compute_burden_level,
+    voxel_volume_from_affine,
+)
 from src.model import build_model  # noqa: E402
 from src.utils import get_device, load_config, resolve_path  # noqa: E402
 
@@ -44,20 +48,9 @@ from src.utils import get_device, load_config, resolve_path  # noqa: E402
 # -----------------------------------------------------------------------------
 # Biomarkers
 # -----------------------------------------------------------------------------
-def voxel_volume_from_affine(affine: np.ndarray) -> float:
-    """Physical volume (mm^3) of one voxel = |det| of the 3x3 rotation/scaling block."""
-    return float(abs(np.linalg.det(np.asarray(affine, dtype=np.float64)[:3, :3])))
-
-
 def lesion_load_category(total_volume_mm3: float, thresholds: dict[str, float]) -> str:
     """Indicative, NON-validated stratification of the WMH lesion load."""
-    if total_volume_mm3 <= 0:
-        return "None"
-    if total_volume_mm3 < thresholds["low"]:
-        return "Low"
-    if total_volume_mm3 < thresholds["moderate"]:
-        return "Moderate"
-    return "High"
+    return compute_burden_level(total_volume_mm3, thresholds)
 
 
 def compute_biomarkers(
@@ -72,6 +65,7 @@ def compute_biomarkers(
     Returns the cleaned binary mask (uint8) and a JSON-serialisable dictionary.
     """
     thresholds = thresholds or {"low": 1000.0, "moderate": 5000.0}
+    affine_arr = np.asarray(affine, dtype=np.float64)
     binary = np.ascontiguousarray(mask > 0).astype(np.uint8)
 
     raw_labels, n_raw = cc3d.connected_components(binary, connectivity=connectivity, return_N=True)
@@ -79,27 +73,38 @@ def compute_biomarkers(
     cleaned = cc3d.dust(binary, threshold=int(min_lesion_voxels), connectivity=connectivity, in_place=False)
     labels, n_lesions = cc3d.connected_components(cleaned, connectivity=connectivity, return_N=True)
 
-    voxel_vol = voxel_volume_from_affine(affine)
+    voxel_vol = voxel_volume_from_affine(affine_arr)
     voxel_counts = np.bincount(labels.ravel(), minlength=n_lesions + 1)[1:] if n_lesions else np.array([], int)
     volumes = voxel_counts.astype(np.float64) * voxel_vol
     total = float(volumes.sum())
 
-    # Centroids (voxel coordinates) of each lesion, useful for reporting/visual QA.
+    # Snapped physical centroids of each lesion, relabeled 1..N in descending order of volume.
     lesions = []
     if n_lesions:
         stats = cc3d.statistics(labels)
+        spacing_arr = np.linalg.norm(affine_arr[:3, :3], axis=0)
+        raw_items = []
         for idx in range(1, n_lesions + 1):
-            centroid = np.asarray(stats["centroids"][idx]).tolist()
-            lesions.append(
+            comp_coords = np.argwhere(labels == idx)
+            com = np.asarray(stats["centroids"][idx], dtype=np.float64)
+            if comp_coords.size > 0:
+                scaled_diff = (comp_coords - com) * spacing_arr
+                nearest_idx = int(np.argmin(np.sum(scaled_diff ** 2, axis=1)))
+                centroid_vox = comp_coords[nearest_idx].astype(np.float64)
+            else:
+                centroid_vox = com
+            centroid_ras_mm = nib.affines.apply_affine(affine_arr, centroid_vox)
+            raw_items.append(
                 {
-                    "id": idx,
                     "voxels": int(voxel_counts[idx - 1]),
                     "volume_mm3": round(float(volumes[idx - 1]), 3),
-                    "centroid_voxel": [round(c, 1) for c in centroid],
-                    "centroid_mm": [round(float(v), 2) for v in (affine[:3, :3] @ centroid + affine[:3, 3])],
+                    "centroid_voxel": [round(float(c), 2) for c in centroid_vox],
+                    "centroid_mm": [round(float(v), 2) for v in centroid_ras_mm],
                 }
             )
-        lesions.sort(key=lambda d: d["volume_mm3"], reverse=True)
+        raw_items.sort(key=lambda d: (d["volume_mm3"], d["voxels"]), reverse=True)
+        for rank, item in enumerate(raw_items, start=1):
+            lesions.append({"id": int(rank), **item})
 
     biomarkers = {
         "n_lesions": int(n_lesions),
@@ -139,8 +144,11 @@ class WMHSegmenter:
             self.cfg = load_config(config_path, mode=mode or "debug")
         else:
             self.cfg = ckpt["config"]
-            if mode is not None:
-                self.cfg["run"] = {**load_config(config_path, mode=mode)["run"]}
+            if mode is not None or "run" not in self.cfg:
+                self.cfg["run"] = {**load_config(config_path, mode=mode or "debug")["run"]}
+
+        if self.device.type == "cpu":
+            self.cfg["run"]["sw_batch_size"] = 1
 
         self.model = build_model(self.cfg["model"]).to(self.device)
         self.model.load_state_dict(ckpt["model_state_dict"])

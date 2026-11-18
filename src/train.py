@@ -179,8 +179,11 @@ def main() -> None:
         model.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_dice = float(ckpt.get("best_dice", -1.0))
+        best_epoch = int(ckpt.get("best_epoch", 0))
         logger.info("Resumed from %s (epoch %d, best Dice %.4f)", args.resume, start_epoch - 1, best_dice)
 
     # ---- Bookkeeping ---------------------------------------------------------
@@ -198,7 +201,9 @@ def main() -> None:
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
             "best_dice": best_dice,
+            "best_epoch": best_epoch,
             "val_dice": val_dice,
             "config": cfg,  # everything needed to rebuild the model at inference time
         }

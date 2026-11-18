@@ -34,8 +34,11 @@ _BURDEN_HEX = {
 }
 
 
-def _select_focus_indices(mask_c: np.ndarray) -> tuple[int, int, int]:
-    """Choose representative RAS voxel coordinates (x, y, z) centered on the largest lesion."""
+def _select_focus_indices(
+    mask_c: np.ndarray,
+    zooms: tuple[float, float, float] | np.ndarray | None = None,
+) -> tuple[int, int, int]:
+    """Choose representative RAS voxel coordinates (x, y, z) on the largest lesion."""
     binary = mask_c > 0
     if not np.any(binary):
         cx, cy, cz = (np.array(mask_c.shape[:3]) // 2).tolist()
@@ -53,10 +56,14 @@ def _select_focus_indices(mask_c: np.ndarray) -> tuple[int, int, int]:
     else:
         coords = np.argwhere(binary)
 
-    centre = np.round(coords.mean(axis=0)).astype(int)
-    cx = int(np.clip(centre[0], 0, mask_c.shape[0] - 1))
-    cy = int(np.clip(centre[1], 0, mask_c.shape[1] - 1))
-    cz = int(np.clip(centre[2], 0, mask_c.shape[2] - 1))
+    mean_coord = coords.mean(axis=0)
+    diff = coords - mean_coord
+    if zooms is not None:
+        diff = diff * np.asarray(zooms, dtype=np.float64)
+    nearest = coords[int(np.argmin(np.sum(diff ** 2, axis=1)))]
+    cx = int(np.clip(nearest[0], 0, mask_c.shape[0] - 1))
+    cy = int(np.clip(nearest[1], 0, mask_c.shape[1] - 1))
+    cz = int(np.clip(nearest[2], 0, mask_c.shape[2] - 1))
     return cx, cy, cz
 
 
@@ -84,7 +91,7 @@ def render_orthogonal_figure(
     else:
         vmin, vmax = 0.0, 1.0
 
-    cx, cy, cz = _select_focus_indices(mask_c)
+    cx, cy, cz = _select_focus_indices(mask_c, zooms=zooms)
     lesion_cmap = ListedColormap([[1.0, 0.09, 0.27, 0.68]])
 
     planes = [
@@ -241,13 +248,17 @@ def generate_pdf_report(
     orig_name = str(params.get("filename") or Path(input_path).name)
     prob_thr = provenance.get("prob_threshold", params.get("prob_threshold", 0.5))
     min_vox = provenance.get("min_lesion_voxels", params.get("min_lesion_voxels", 3))
-    strip_flag = summary.get("skull_strip", params.get("skull_strip", False))
-    strip_method = summary.get("skull_strip_method", "morphological")
+    strip_flag = bool(summary.get("skull_strip", params.get("skull_strip", False)))
+    strip_method = str(summary.get("skull_strip_method", "morphological"))
+    if strip_flag:
+        strip_display = "HD-BET (hd-bet)" if strip_method == "hd-bet" else f"Enabled ({strip_method})"
+    else:
+        strip_display = f"Disabled ({strip_method} brain mask)"
 
     meta_rows = [
         ["Input Volume", orig_name, "Voxel Spacing", spacing_str],
         ["Prob. Threshold", f"{float(prob_thr):.2f}", "Min Lesion Size", f"{int(min_vox)} voxels"],
-        ["Skull-Stripping", f"{'HD-BET' if strip_flag else 'Disabled'} ({strip_method})", "Runtime", f"{summary['inference_time_sec']:.3f} s"],
+        ["Skull-Stripping", strip_display, "Runtime", f"{summary['inference_time_sec']:.3f} s"],
     ]
     meta_table = Table(
         meta_rows,

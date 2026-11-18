@@ -14,9 +14,13 @@ class LesionItem(BaseModel):
     voxels: int
     volume_mm3: float
     centroid_mm: list[float] = Field(..., min_length=3, max_length=3)
+    centroid_ras_mm: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    centroid_vox: list[float] | None = Field(default=None, min_length=3, max_length=3)
     location: Literal["PWMH", "DWMH"] = "DWMH"
     hemisphere: Literal["Left", "Right", "Midline"] = "Midline"
     ventricle_dist_mm: float = 0.0
+    left_volume_mm3: float | None = None
+    right_volume_mm3: float | None = None
     approved: bool = True
 
 

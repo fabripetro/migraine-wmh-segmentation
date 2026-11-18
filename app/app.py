@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import cc3d
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -46,16 +47,24 @@ load_segmenter = load_engine
 
 
 def list_local_scans() -> list[Path]:
-    """FLAIR volumes available under data/ (label / mask files are excluded)."""
+    """FLAIR volumes available under data/ (label, mask, test, and duplicate orig files excluded)."""
     if not DATA_DIR.exists():
         return []
-    return [
+    candidates = [
         p
         for p in sorted(DATA_DIR.rglob("*.nii*"))
         if p.name.endswith((".nii", ".nii.gz"))
         and not any(h in p.name.lower() for h in LABEL_HINTS)
         and (p.name.lower() in ("flair.nii.gz", "flair.nii") or "flair" in p.name.lower())
+        and "additional_annotations" not in p.relative_to(DATA_DIR).parts
+        and "test" not in p.relative_to(DATA_DIR).parts
     ]
+    filtered: list[Path] = []
+    for p in candidates:
+        if p.parent.name.lower() == "orig" and (p.parent.parent / "pre" / p.name).exists():
+            continue
+        filtered.append(p)
+    return filtered
 
 
 def find_ground_truth(scan: Path) -> Path | None:
@@ -79,10 +88,28 @@ def dice(a: np.ndarray, b: np.ndarray) -> float:
     return float(2 * np.logical_and(a_bin, b_bin).sum() / denom) if denom else 1.0
 
 
-def nifti_bytes(array: np.ndarray, affine: np.ndarray) -> bytes:
-    """Serialise a mask to .nii.gz bytes for download."""
-    img = nib.Nifti1Image(array.astype(np.uint8), affine)
-    img.header.set_xyzt_units(xyz="mm")
+def nifti_bytes(
+    array: np.ndarray,
+    affine: np.ndarray,
+    reference: nib.Nifti1Image | None = None,
+) -> bytes:
+    """Serialise a mask to .nii.gz bytes for download, preserving qform/sform spatial headers."""
+    if reference is not None:
+        header = reference.header.copy()
+        header.set_data_dtype(np.uint8)
+        img = nib.Nifti1Image(array.astype(np.uint8), reference.affine, header=header)
+        img.header.set_slope_inter(1.0, 0.0)
+        qform, qcode = reference.get_qform(coded=True)
+        sform, scode = reference.get_sform(coded=True)
+        if qform is not None:
+            img.set_qform(qform, code=int(qcode))
+        if sform is not None:
+            img.set_sform(sform, code=int(scode))
+    else:
+        img = nib.Nifti1Image(array.astype(np.uint8), affine)
+        img.header.set_xyzt_units(xyz="mm")
+        img.set_qform(affine, code=1)
+        img.set_sform(affine, code=1)
     with tempfile.NamedTemporaryFile(suffix=".nii.gz", delete=True) as tmp:
         nib.save(img, tmp.name)
         return Path(tmp.name).read_bytes()
@@ -214,6 +241,23 @@ def _render_results(analysis: dict[str, Any], opacity: float) -> None:
         f"font-weight:600;text-align:center;margin-top:4px'>{summary['burden_level']}</div></div>",
         unsafe_allow_html=True,
     )
+
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric(
+        "Brain Volume",
+        f"{summary.get('brain_volume_ml', 0.0):.1f} mL",
+        f"Normalized: {summary.get('normalized_wmh_pct', 0.0):.3f}%",
+        delta_color="off",
+    )
+    a2.metric("Periventricular (PWMH)", f"{summary.get('pwmh_ml', 0.0):.3f} mL")
+    a3.metric("Deep (DWMH)", f"{summary.get('dwmh_ml', 0.0):.3f} mL")
+    a4.metric(
+        "Laterality (L / R)",
+        f"{summary.get('left_wmh_ml', 0.0):.2f} / {summary.get('right_wmh_ml', 0.0):.2f} mL",
+        f"Asymmetry Index: {summary.get('asymmetry_index', 0.0):+.2f}",
+        delta_color="off",
+    )
+
     if analysis["gt"] is not None:
         st.success(
             f"Reference label found → Dice vs ground truth: **{dice(analysis['mask'], analysis['gt']):.3f}**"
@@ -237,7 +281,20 @@ def _render_results(analysis: dict[str, Any], opacity: float) -> None:
     )
 
     if mask_c.any():
-        centre = np.round(np.argwhere(mask_c > 0).mean(axis=0)).astype(int)
+        lbl_c, n_c = cc3d.connected_components(
+            np.ascontiguousarray(mask_c > 0, dtype=np.uint8),
+            connectivity=26,
+            return_N=True,
+        )
+        if n_c > 0:
+            cnts = np.bincount(lbl_c.ravel(), minlength=n_c + 1)[1:]
+            coords = np.argwhere(lbl_c == (int(np.argmax(cnts)) + 1))
+        else:
+            coords = np.argwhere(mask_c > 0)
+        mean_c = coords.mean(axis=0)
+        diff = (coords - mean_c) * zooms
+        nearest = coords[int(np.argmin(np.sum(diff ** 2, axis=1)))]
+        centre = nearest.astype(int)
     else:
         centre = np.array(img_c.shape) // 2
     x_dim, y_dim, z_dim = img_c.shape
@@ -295,7 +352,12 @@ def _render_results(analysis: dict[str, Any], opacity: float) -> None:
 
     st.subheader("Lesion inventory")
     if lesions:
-        df = pd.DataFrame(lesions)[["id", "voxels", "volume_mm3", "centroid_mm"]]
+        cols = [
+            c
+            for c in ["id", "location", "hemisphere", "voxels", "volume_mm3", "ventricle_dist_mm", "centroid_mm"]
+            if c in lesions[0]
+        ]
+        df = pd.DataFrame(lesions)[cols]
         t1, t2 = st.columns([3, 2])
         t1.dataframe(df, width="stretch", hide_index=True, height=300)
         fig = px.histogram(

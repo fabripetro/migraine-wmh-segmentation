@@ -87,11 +87,14 @@ def get_engine() -> WMHInferenceEngine | None:
 
 def _save_job_state(job_id: str, state: dict[str, Any]) -> None:
     """Persist job state both in memory and to /tmp/wmh_jobs/{job_id}/job.json."""
-    with _JOBS_LOCK:
-        _JOBS[job_id] = state
     job_file = JOBS_ROOT / job_id / "job.json"
     job_file.parent.mkdir(parents=True, exist_ok=True)
-    job_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_file = job_file.with_suffix(".json.tmp")
+    payload = json.dumps(state, indent=2)
+    with _JOBS_LOCK:
+        _JOBS[job_id] = state
+        tmp_file.write_text(payload, encoding="utf-8")
+        tmp_file.replace(job_file)
 
 
 def _load_job_state(job_id: str) -> dict[str, Any] | None:
@@ -109,11 +112,14 @@ def _load_job_state(job_id: str) -> dict[str, Any] | None:
 
 
 def _save_batch_state(batch_id: str, state: dict[str, Any]) -> None:
-    with _JOBS_LOCK:
-        _BATCHES[batch_id] = state
     batch_file = BATCHES_ROOT / f"{batch_id}.json"
     batch_file.parent.mkdir(parents=True, exist_ok=True)
-    batch_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_file = batch_file.with_suffix(".json.tmp")
+    payload = json.dumps(state, indent=2)
+    with _JOBS_LOCK:
+        _BATCHES[batch_id] = state
+        tmp_file.write_text(payload, encoding="utf-8")
+        tmp_file.replace(batch_file)
 
 
 def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
@@ -129,17 +135,43 @@ def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
     return None
 
 
+_SKIP_DIR_PARTS = {"", ".", "/", "anat", "pre", "orig", "flair", "training", "test", "images", "scans"}
+_EXCLUDED_NIFTI_HINTS = ("wmh", "label", "mask", "seg", "pred", "prob", "3dt1", "t1w")
+
+
+def is_valid_flair_filename(member_path: str) -> bool:
+    """Return True if a NIfTI path appears to be an anatomical T2-FLAIR scan rather than T1 or a mask."""
+    norm = member_path.replace("\\", "/").strip("/")
+    low_path = f"/{norm.lower()}"
+    low_name = Path(norm).name.lower()
+    if not (low_name.endswith(".nii.gz") or low_name.endswith(".nii")):
+        return False
+    if any(hint in low_name for hint in _EXCLUDED_NIFTI_HINTS):
+        return False
+    if (
+        low_name in ("t1.nii", "t1.nii.gz")
+        or "_t1." in low_name
+        or "-t1." in low_name
+        or "/t1." in low_path
+    ):
+        return False
+    return True
+
+
 def extract_subject_id(rel_path: str) -> str:
-    """Extract a clean BIDS subject ID (e.g. 'sub-01') or fallback stem from a path."""
+    """Extract a clean BIDS subject ID (e.g. 'sub-01', 'Utrecht_49') or fallback stem from a path."""
     norm = rel_path.replace("\\", "/").strip("/")
     match = re.search(r"(sub-[A-Za-z0-9]+)", norm)
     if match:
         return match.group(1)
 
     p = Path(norm)
-    parent = p.parent.name
-    if parent and parent not in (".", "/", "anat", "pre", "flair"):
-        return parent
+    meaningful = [part for part in reversed(p.parent.parts) if part.lower() not in _SKIP_DIR_PARTS]
+    if meaningful:
+        subj = meaningful[0]
+        if subj.isdigit() and len(meaningful) > 1:
+            return f"{meaningful[1]}_{subj}"
+        return subj
 
     name = p.name
     for suffix in (".nii.gz", ".nii"):
@@ -445,7 +477,7 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
 
 
 @app.post("/api/v1/jobs/{job_id}/filter", response_model=JobStatusResponse)
-async def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusResponse:
+def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusResponse:
     """Human-in-the-Loop QC: filter lesions by approved IDs and regenerate mask/JSON/PDF."""
     state = _load_job_state(job_id)
     if state is None:
@@ -525,6 +557,8 @@ async def submit_batch(
         if lower_name.endswith(".zip"):
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                    candidates: list[tuple[zipfile.ZipInfo, str]] = []
+                    subjects_with_pre: set[str] = set()
                     for info in sorted(zf.infolist(), key=lambda x: x.filename):
                         if info.is_dir():
                             continue
@@ -533,13 +567,24 @@ async def submit_batch(
                             continue
                         if ".." in Path(member_name).parts:
                             continue
-                        low_member = member_name.lower()
-                        if low_member.endswith(".nii.gz") or low_member.endswith(".nii"):
-                            subj_id = extract_subject_id(member_name)
-                            discovered.append((subj_id, Path(member_name).name, zf.read(info)))
+                        if not is_valid_flair_filename(member_name):
+                            continue
+                        mp = Path(member_name)
+                        if mp.parent.name.lower() == "pre":
+                            subjects_with_pre.add(str(mp.parent.parent))
+                        candidates.append((info, member_name))
+
+                    for info, member_name in candidates:
+                        mp = Path(member_name)
+                        if mp.parent.name.lower() == "orig" and str(mp.parent.parent) in subjects_with_pre:
+                            continue
+                        subj_id = extract_subject_id(member_name)
+                        discovered.append((subj_id, mp.name, zf.read(info)))
             except zipfile.BadZipFile as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{raw_name}': {exc}") from exc
         elif lower_name.endswith(".nii.gz") or lower_name.endswith(".nii"):
+            if len(files) > 1 and not is_valid_flair_filename(raw_name):
+                continue
             subj_id = extract_subject_id(raw_name)
             discovered.append((subj_id, Path(raw_name).name, content))
         else:
@@ -668,7 +713,10 @@ async def export_batch_csv(batch_id: str) -> Response:
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="wmh_cohort_{batch_id[:8]}.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="wmh_cohort_{batch_id[:8]}.csv"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -702,6 +750,7 @@ async def get_job_mask(job_id: str) -> FileResponse:
         path=str(mask_path),
         media_type="application/gzip",
         filename=f"wmh_mask_{job_id[:8]}.nii.gz",
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -718,4 +767,5 @@ async def get_job_report(job_id: str) -> FileResponse:
         path=str(pdf_path),
         media_type="application/pdf",
         filename=f"wmh_report_{job_id[:8]}.pdf",
+        headers={"Cache-Control": "no-store"},
     )

@@ -18,6 +18,9 @@
     volumesLoaded: false,
     inventoryOpen: false,
     qcFilterPromise: Promise.resolve(),
+    qcSyncSeq: 0,
+    qcPendingCount: 0,
+    lastBatchData: null,
   };
 
   const dom = {
@@ -244,8 +247,20 @@
 
     const pwmhMl = active.filter((l) => l.location === "PWMH").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
     const dwmhMl = active.filter((l) => l.location === "DWMH").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
-    const leftMl = active.filter((l) => l.hemisphere === "Left").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
-    const rightMl = active.filter((l) => l.hemisphere === "Right").reduce((a, l) => a + Number(l.volume_mm3 || 0), 0) / 1000.0;
+    const leftMl =
+      active.reduce((a, l) => {
+        if (l.left_volume_mm3 !== undefined && l.left_volume_mm3 !== null) {
+          return a + Number(l.left_volume_mm3);
+        }
+        return a + (l.hemisphere === "Left" ? Number(l.volume_mm3 || 0) : 0);
+      }, 0) / 1000.0;
+    const rightMl =
+      active.reduce((a, l) => {
+        if (l.right_volume_mm3 !== undefined && l.right_volume_mm3 !== null) {
+          return a + Number(l.right_volume_mm3);
+        }
+        return a + (l.hemisphere === "Right" ? Number(l.volume_mm3 || 0) : 0);
+      }, 0) / 1000.0;
     const latDenom = leftMl + rightMl;
     const asym = latDenom > 0 ? (leftMl - rightMl) / latDenom : 0.0;
 
@@ -298,20 +313,35 @@
     renderLesionTable(result.lesions || []);
   }
 
-  function focusLesion(centroidMm, rowEl) {
-    if (rowEl) {
-      document.querySelectorAll(".lesion-row").forEach((r) => r.classList.remove("lesion-row-selected"));
-      rowEl.classList.add("lesion-row-selected");
-    }
-    if (!state.nv || !state.volumesLoaded || !Array.isArray(centroidMm)) return;
+  function focusLesion(lesionOrCoords, rowEl) {
     try {
-      const frac = state.nv.mm2frac(centroidMm);
-      if (frac && frac.length >= 3) {
-        state.nv.scene.crosshairPos = frac;
-        state.nv.drawScene();
-        const [x, y, z] = centroidMm.map((v) => Number(v).toFixed(1));
-        dom.crosshairReadout.textContent = `RAS: (${x}, ${y}, ${z}) mm`;
+      if (rowEl) {
+        document.querySelectorAll(".lesion-row").forEach((r) => r.classList.remove("lesion-row-selected"));
+        rowEl.classList.add("lesion-row-selected");
       }
+      if (!state.nv || !state.volumesLoaded) return;
+
+      const targetMm = Array.isArray(lesionOrCoords)
+        ? lesionOrCoords
+        : (lesionOrCoords?.centroid_ras_mm || lesionOrCoords?.centroid_mm);
+      if (!targetMm || targetMm.length < 3) return;
+
+      const mmVec = [Number(targetMm[0]), Number(targetMm[1]), Number(targetMm[2])];
+      if (!mmVec.every((v) => Number.isFinite(v))) return;
+
+      const baseFrac = state.nv.mm2frac(mmVec);
+      if (!baseFrac || baseFrac.length < 3 || !baseFrac.every((v) => Number.isFinite(Number(v)))) return;
+
+      const finalFrac = [
+        Math.min(1.0, Math.max(0.0, Number(baseFrac[0]))),
+        Math.min(1.0, Math.max(0.0, Number(baseFrac[1]))),
+        Math.min(1.0, Math.max(0.0, Number(baseFrac[2]))),
+      ];
+
+      state.nv.scene.crosshairPos = finalFrac;
+      state.nv.drawScene();
+      const [x, y, z] = mmVec.map((v) => v.toFixed(1));
+      dom.crosshairReadout.textContent = `RAS: (${x}, ${y}, ${z}) mm`;
     } catch (err) {
       console.warn("Unable to focus lesion centroid:", err);
     }
@@ -343,7 +373,10 @@
   }
 
   function queueBackendQcSync(jobId, approvedIds) {
+    const seq = ++state.qcSyncSeq;
+    state.qcPendingCount += 1;
     dom.qcSyncIndicator.classList.remove("hidden");
+
     state.qcFilterPromise = state.qcFilterPromise
       .then(async () => {
         const resp = await fetch(`/api/v1/jobs/${jobId}/filter`, {
@@ -356,9 +389,16 @@
           throw new Error(err.detail || `QC filter failed (HTTP ${resp.status})`);
         }
         const updated = await resp.json();
-        if (updated.result && state.jobId === jobId) {
+        if (updated.result && state.jobId === jobId && seq === state.qcSyncSeq) {
           state.result = updated.result;
           renderSummaryCards(updated.result.summary);
+          if (state.lastBatchData && Array.isArray(state.lastBatchData.items)) {
+            const batchItem = state.lastBatchData.items.find((i) => i.job_id === jobId);
+            if (batchItem) {
+              batchItem.summary = updated.result.summary;
+              renderBatchQueue(state.lastBatchData);
+            }
+          }
           await refreshMaskOverlay(jobId);
         }
       })
@@ -366,7 +406,10 @@
         showErrorAlert(err.message || "Failed syncing QC lesion filter.");
       })
       .finally(() => {
-        dom.qcSyncIndicator.classList.add("hidden");
+        state.qcPendingCount = Math.max(0, state.qcPendingCount - 1);
+        if (state.qcPendingCount === 0) {
+          dom.qcSyncIndicator.classList.add("hidden");
+        }
       });
   }
 
@@ -401,7 +444,8 @@
 
     lesions.forEach((item) => {
       const isApproved = item.approved !== false;
-      const [cx, cy, cz] = item.centroid_mm.map((v) => Number(v).toFixed(2));
+      const displayCoords = item.centroid_ras_mm || item.centroid_mm;
+      const [cx, cy, cz] = displayCoords.map((v) => Number(v).toFixed(2));
       const loc = item.location || "DWMH";
       const hemi = item.hemisphere || "Midline";
       const locBadge =
@@ -411,6 +455,7 @@
 
       const tr = document.createElement("tr");
       tr.className = `lesion-row${isApproved ? "" : " lesion-row-excluded"}`;
+      tr.dataset.lesionId = String(item.id);
       tr.innerHTML = `
         <td class="px-3 py-2" data-qc-cell="1">
           <input type="checkbox" class="qc-checkbox" ${isApproved ? "checked" : ""} aria-label="Include lesion #${item.id}" />
@@ -430,7 +475,7 @@
       checkbox.addEventListener("click", (e) => e.stopPropagation());
       checkbox.addEventListener("change", (e) => handleQcToggle(item.id, e.target.checked, tr));
 
-      tr.addEventListener("click", () => focusLesion(item.centroid_mm, tr));
+      tr.addEventListener("click", () => focusLesion(item, tr));
       dom.lesionTableBody.appendChild(tr);
     });
   }
@@ -463,16 +508,41 @@
         },
       ]);
       state.volumesLoaded = true;
+      const activeSliceBtn = document.querySelector(".slice-mode-btn.view-btn-active");
+      if (activeSliceBtn) {
+        const sliceMap = {
+          multiplanar: state.nv.sliceTypeMultiplanar,
+          axial: state.nv.sliceTypeAxial,
+          coronal: state.nv.sliceTypeCoronal,
+          sagittal: state.nv.sliceTypeSagittal,
+          render: state.nv.sliceTypeRender,
+        };
+        const targetMode = sliceMap[activeSliceBtn.dataset.slice];
+        if (targetMode !== undefined) {
+          state.nv.setSliceType(targetMode);
+        }
+      }
+      if (typeof state.nv.updateGLVolume === "function") {
+        state.nv.updateGLVolume();
+      }
+      state.nv.drawScene();
 
       const firstActive = (result.lesions || []).find((l) => l.approved !== false) || (result.lesions || [])[0];
       if (firstActive) {
-        focusLesion(firstActive.centroid_mm, dom.lesionTableBody.querySelector("tr"));
+        try {
+          const targetRow =
+            dom.lesionTableBody.querySelector(`tr[data-lesion-id="${firstActive.id}"]`) ||
+            dom.lesionTableBody.querySelector("tr");
+          focusLesion(firstActive, targetRow);
+        } catch (focusErr) {
+          console.warn("Initial lesion focus skipped:", focusErr);
+        }
       }
     } catch (err) {
       console.error("Failed loading volumes into NiiVue:", err);
       dom.glCanvas.classList.add("hidden");
       dom.viewerPlaceholder.classList.remove("hidden");
-      showErrorAlert("Unable to render volume in WebGL viewer.");
+      showErrorAlert(`Unable to render volume in WebGL viewer: ${err?.message || err}`);
     }
   }
 
@@ -566,7 +636,7 @@
       if (item.status === "completed") {
         btn.addEventListener("click", async () => {
           await inspectCompletedJob(item.job_id, item.filename);
-          renderBatchQueue(batchData);
+          renderBatchQueue(state.lastBatchData || batchData);
         });
       } else if (item.status === "failed" && item.error) {
         btn.addEventListener("click", () => showErrorAlert(`${item.subject_id}: ${item.error}`));
@@ -580,6 +650,7 @@
       const resp = await fetch(`/api/v1/batch/${batchId}`);
       if (!resp.ok) throw new Error(`Batch poll failed (HTTP ${resp.status})`);
       const data = await resp.json();
+      state.lastBatchData = data;
       renderBatchQueue(data);
 
       // Auto-load the first completed subject into the 3D viewer if nothing is loaded yet
@@ -587,7 +658,7 @@
         const firstDone = (data.items || []).find((i) => i.status === "completed");
         if (firstDone) {
           await inspectCompletedJob(firstDone.job_id, firstDone.filename);
-          renderBatchQueue(data);
+          renderBatchQueue(state.lastBatchData || data);
         }
       }
 
@@ -612,6 +683,7 @@
     enableExports(false);
     state.result = null;
     state.volumesLoaded = false;
+    state.lastBatchData = null;
 
     const formData = new FormData();
     formData.append("prob_threshold", dom.probThreshold.value);
@@ -636,6 +708,7 @@
         }
         const batchData = await resp.json();
         state.batchId = batchData.batch_id;
+        state.lastBatchData = batchData;
         state.jobId = null;
         renderBatchQueue(batchData);
         state.pollHandle = setInterval(() => pollBatch(batchData.batch_id), 1000);
@@ -652,6 +725,7 @@
     // Single-scan workflow
     dom.batchQueueBox.classList.add("hidden");
     state.batchId = null;
+    state.lastBatchData = null;
     state.currentScanName = state.selectedFiles[0].name;
     dom.analyzeBtnText.textContent = "Segmenting...";
     formData.append("file", state.selectedFiles[0]);
@@ -774,13 +848,13 @@
     dom.analyzeBtn.addEventListener("click", submitAnalysis);
 
     dom.dlMaskBtn.addEventListener("click", () => {
-      if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/mask`;
+      if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/mask?t=${Date.now()}`;
     });
     dom.dlPdfBtn.addEventListener("click", () => {
-      if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/report.pdf`;
+      if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/report.pdf?t=${Date.now()}`;
     });
     dom.dlCsvBtn.addEventListener("click", () => {
-      if (state.batchId) window.location.href = `/api/v1/batch/${state.batchId}/export.csv`;
+      if (state.batchId) window.location.href = `/api/v1/batch/${state.batchId}/export.csv?t=${Date.now()}`;
     });
     dom.dlJsonBtn.addEventListener("click", () => {
       if (!state.result) return;
