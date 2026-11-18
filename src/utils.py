@@ -37,6 +37,9 @@ def load_config(config_path: str | Path | None = None, mode: str | None = None) 
         cfg["run"] = run_cfg
         if "epochs" in run_cfg:
             cfg["training"]["epochs"] = run_cfg["epochs"]
+        for model_key in ("channels", "init_filters"):
+            if model_key in run_cfg:
+                cfg["model"][model_key] = run_cfg[model_key]
     return cfg
 
 

@@ -7,7 +7,9 @@ import random
 from pathlib import Path
 from typing import Any
 
+import cc3d
 import numpy as np
+import scipy.ndimage as ndi
 import torch
 from monai.data import CacheDataset, DataLoader, Dataset, list_data_collate
 from monai.transforms import (
@@ -178,11 +180,42 @@ def _binarize_label(wmh_value: int) -> BinarizeLabel:
     return BinarizeLabel(wmh_value)
 
 
-class ClipNonZeroPercentiles:
-    """Winsorize non-zero intensities to ``[lower, upper]`` percentiles per volume.
+def _quick_brain_core(vol3d: np.ndarray) -> np.ndarray:
+    """Fast spacing-free core parenchyma mask used to detect unstripped scalp-fat outliers."""
+    pos_mask = vol3d > 0
+    pos = vol3d[pos_mask]
+    if pos.size < 256:
+        return pos_mask
+    p85 = float(np.percentile(pos, 85))
+    clipped = np.clip(pos, 0.0, max(p85, 1e-3))
+    hist, bin_edges = np.histogram(clipped, bins=128)
+    centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w1 = np.cumsum(hist).astype(np.float64)
+    w2 = np.cumsum(hist[::-1])[::-1].astype(np.float64)
+    m1 = np.cumsum(hist * centers) / np.maximum(w1, 1.0)
+    m2 = (np.cumsum((hist * centers)[::-1]) / np.maximum(w2[::-1], 1.0))[::-1]
+    var_between = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    thresh = float(centers[int(np.argmax(var_between))]) if np.any(var_between > 0) else float(np.median(clipped))
+    fg = vol3d > (0.75 * thresh)
+    if not np.any(fg):
+        return pos_mask
+    eroded = ndi.binary_erosion(fg, iterations=2)
+    if not np.any(eroded):
+        eroded = fg
+    comp, n_comp = cc3d.connected_components(np.ascontiguousarray(eroded, dtype=np.uint8), connectivity=6, return_N=True)
+    if n_comp > 0:
+        counts = np.bincount(comp.ravel(), minlength=n_comp + 1)[1:]
+        core = ndi.binary_dilation(comp == (int(np.argmax(counts)) + 1), iterations=2)
+        return np.asarray(core, dtype=bool)
+    return pos_mask
 
-    Stabilizes z-score normalization against scanner-specific hyperintense outliers
-    such as unstripped scalp fat. Picklable for DataLoader worker processes.
+
+class ClipNonZeroPercentiles:
+    """Adaptively winsorize non-zero MRI intensities when extreme outliers are present.
+
+    Leaves clean skull-stripped WMH peaks untouched (preserving lesion contrast),
+    while taming unstripped scalp-fat tails (``p99/p50 > 2.0`` with bright extra-cranial
+    tissue) or severe intensity spikes prior to z-score normalization. Picklable.
     """
 
     def __init__(self, lower: float = 1.0, upper: float = 99.5) -> None:
@@ -192,16 +225,34 @@ class ClipNonZeroPercentiles:
     def __call__(self, x: Any) -> Any:
         is_tensor = isinstance(x, torch.Tensor)
         arr = x.detach().cpu().numpy() if is_tensor else np.asarray(x, dtype=np.float32)
-        nz_mask = arr > 0
-        if np.any(nz_mask):
-            lo, hi = np.percentile(arr[nz_mask], [self.lower, self.upper])
-            clipped = np.array(arr, dtype=np.float32, copy=True)
-            clipped[nz_mask] = np.clip(arr[nz_mask], lo, hi)
-        else:
-            clipped = np.asarray(arr, dtype=np.float32)
+        vol3d = arr[0] if arr.ndim == 4 else arr
+        nz_mask = vol3d > 0
+        nz = vol3d[nz_mask]
+        out = arr
+        if nz.size > 1000:
+            bm = _quick_brain_core(vol3d)
+            bv = vol3d[bm]
+            if bv.size > 100:
+                med = float(np.median(bv))
+                p99_bm = float(np.percentile(bv, 99))
+                bright_out = float(np.mean(vol3d[~bm] > med))
+                p_lo, p_hi = np.percentile(nz, [self.lower, self.upper])
+                if med > 0 and (p99_bm / med) > 2.0 and bright_out > 0.04:
+                    cap = float(np.percentile(nz, 92.0))
+                    out = np.array(arr, dtype=np.float32, copy=True)
+                    out[out > cap] = cap
+                elif float(nz.max()) / max(float(p_hi), 1e-3) > 3.0:
+                    out = np.array(arr, dtype=np.float32, copy=True)
+                    mask_full = out > 0
+                    out[mask_full] = np.clip(out[mask_full], float(p_lo), float(p_hi))
         if is_tensor:
-            return torch.as_tensor(clipped, dtype=x.dtype, device=x.device)
-        return clipped
+            if out is arr:
+                return x
+            # Preserve MONAI MetaTensor metadata & applied_operations for Invertd.
+            res = x.clone()
+            res.copy_(torch.as_tensor(out, dtype=x.dtype, device=x.device))
+            return res
+        return np.asarray(out, dtype=np.float32)
 
 
 def _maybe_clip_transforms(cfg: dict) -> list:

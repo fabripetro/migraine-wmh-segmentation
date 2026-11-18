@@ -525,85 +525,90 @@ class WMHInferenceEngine:
 
     def __init__(
         self,
-        checkpoint_path: str | Path = "checkpoints/best_model.pth",
+        checkpoint_path: str | Path | list[str | Path] | tuple[str | Path, ...] = "checkpoints/best_model.pth",
         device: str = "auto",
         config_path: str | Path | None = None,
         mode: str | None = None,
     ) -> None:
         self.model_loaded: bool = False
         self._lock = threading.Lock()
-
-        resolved_ckpt = resolve_path(checkpoint_path)
-        if not resolved_ckpt.exists():
-            raise FileNotFoundError(
-                f"Checkpoint not found: {resolved_ckpt}. Train a model first (src/train.py)."
-            )
-
-        self.checkpoint_path = resolved_ckpt
-        self.checkpoint_sha256 = file_sha256(resolved_ckpt)
         self.device = get_device(device)
-        ckpt = torch.load(resolved_ckpt, map_location=self.device, weights_only=False)
 
-        if config_path is not None or "config" not in ckpt:
-            self.cfg = load_config(config_path, mode=mode or "debug")
+        if isinstance(checkpoint_path, (list, tuple)):
+            raw_paths = [str(p) for p in checkpoint_path]
         else:
-            self.cfg = copy.deepcopy(ckpt["config"])
-            if mode is not None or "run" not in self.cfg:
-                self.cfg["run"] = {**load_config(config_path, mode=mode or "debug")["run"]}
+            raw_paths = [p.strip() for p in str(checkpoint_path).split(",") if p.strip()]
+        if not raw_paths:
+            raw_paths = ["checkpoints/best_model.pth"]
 
-        if self.device.type == "cpu":
-            self.cfg["run"]["sw_batch_size"] = 1
+        self.members: list[dict[str, Any]] = []
+        for raw_p in raw_paths:
+            resolved_ckpt = resolve_path(raw_p)
+            if not resolved_ckpt.exists():
+                raise FileNotFoundError(
+                    f"Checkpoint not found: {resolved_ckpt}. Train a model first (src/train.py)."
+                )
+            ckpt = torch.load(resolved_ckpt, map_location=self.device, weights_only=False)
+            if config_path is not None or "config" not in ckpt:
+                m_cfg = load_config(config_path, mode=mode or "debug")
+            else:
+                m_cfg = copy.deepcopy(ckpt["config"])
+                if mode is not None or "run" not in m_cfg:
+                    m_cfg["run"] = {**load_config(config_path, mode=mode or "debug")["run"]}
+            if self.device.type == "cpu":
+                m_cfg["run"]["sw_batch_size"] = 1
 
-        self.model = build_model(self.cfg["model"]).to(self.device)
-        self.model.load_state_dict(ckpt["model_state_dict"])
-        self.model.eval()
+            m_model = build_model(m_cfg["model"]).to(self.device)
+            m_model.load_state_dict(ckpt["model_state_dict"])
+            m_model.eval()
+            m_pre = get_inference_transforms(m_cfg)
+            self.members.append({
+                "path": resolved_ckpt,
+                "sha256": file_sha256(resolved_ckpt),
+                "epoch": ckpt.get("epoch"),
+                "val_dice": ckpt.get("best_dice", ckpt.get("val_dice")),
+                "cfg": m_cfg,
+                "model": m_model,
+                "pre": m_pre,
+                "post": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=False, to_tensor=True),
+                "post_nearest": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=True, to_tensor=True),
+                "use_amp": bool(m_cfg["training"].get("amp", True)) and self.device.type == "cuda",
+            })
+
+        primary = self.members[0]
+        self.checkpoint_path = primary["path"]
+        self.checkpoint_sha256 = primary["sha256"]
+        self.cfg = primary["cfg"]
+        self.model = primary["model"]
+        self.pre = primary["pre"]
+        self.post = primary["post"]
+        self.post_nearest = primary["post_nearest"]
+        self.use_amp = primary["use_amp"]
         self.model_loaded = True
 
+        arch_names = [str(m["cfg"]["model"]["name"]) for m in self.members]
+        model_label = arch_names[0] if len(arch_names) == 1 else f"ensemble({'+'.join(arch_names)})"
         self.checkpoint_info = {
-            "path": str(resolved_ckpt),
-            "sha256": self.checkpoint_sha256,
-            "epoch": ckpt.get("epoch"),
-            "val_dice": ckpt.get("best_dice", ckpt.get("val_dice")),
-            "model": self.cfg["model"]["name"],
+            "path": ", ".join(str(m["path"]) for m in self.members),
+            "sha256": primary["sha256"],
+            "epoch": primary["epoch"],
+            "val_dice": primary["val_dice"],
+            "model": model_label,
         }
-        self.pre = get_inference_transforms(self.cfg)
-        self.post = Invertd(
-            keys="pred",
-            transform=self.pre,
-            orig_keys="image",
-            nearest_interp=False,
-            to_tensor=True,
-        )
-        self.post_nearest = Invertd(
-            keys="pred",
-            transform=self.pre,
-            orig_keys="image",
-            nearest_interp=True,
-            to_tensor=True,
-        )
-        self.use_amp = bool(self.cfg["training"].get("amp", True)) and self.device.type == "cuda"
 
-    @torch.no_grad()
-    def predict_probability(
+    def _predict_member_probability(
         self,
-        input_path: str | Path,
-        _validate: bool = True,
+        member: dict[str, Any],
+        nii_raw: nib.Nifti1Image,
+        input_path: Path,
         tta: bool | None = None,
         brain_mask: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Return the voxel-wise WMH probability map on the ORIGINAL image grid."""
-        input_path = Path(input_path)
-        if not input_path.exists():
-            raise FileNotFoundError(f"Input NIfTI file not found: {input_path}")
-        nii_raw = nib.load(str(input_path))
-        if _validate:
-            validate_flair_volume(nii_raw)
-
-        # For checkpoints trained without percentile clipping, adaptively tame extreme
-        # non-skull-stripped scalp-fat outliers so brain WMH z-scores are not compressed.
+        """Compute voxel-wise WMH probability map for one ensemble member on the original grid."""
+        m_cfg = member["cfg"]
         pre_path = input_path
         tmp_clip_dir: tempfile.TemporaryDirectory[str] | None = None
-        if not self.cfg.get("data", {}).get("clip_percentiles"):
+        if not m_cfg.get("data", {}).get("clip_percentiles"):
             raw_arr = np.asarray(nii_raw.get_fdata(dtype=np.float32))
             if raw_arr.ndim > 3:
                 raw_arr = np.squeeze(raw_arr)[..., 0] if np.squeeze(raw_arr).ndim > 3 else np.squeeze(raw_arr)
@@ -623,60 +628,88 @@ class WMHInferenceEngine:
                         nib.save(nib.Nifti1Image(clipped, nii_raw.affine, nii_raw.header), str(pre_path))
 
         try:
-            with self._lock:
-                data = self.pre({"image": str(pre_path)})
-                x = data["image"].unsqueeze(0).to(self.device)
-                icfg = self.cfg["inference"]
-                use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
-                roi_size = tuple(self.cfg["run"]["patch_size"])
-                sw_batch_size = int(self.cfg["run"]["sw_batch_size"])
-                sw_overlap = float(icfg["sw_overlap"])
-                sw_mode = icfg["sw_mode"]
+            data = member["pre"]({"image": str(pre_path)})
+            x = data["image"].unsqueeze(0).to(self.device)
+            icfg = m_cfg["inference"]
+            use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
+            roi_size = tuple(m_cfg["run"]["patch_size"])
+            sw_batch_size = int(m_cfg["run"]["sw_batch_size"])
+            sw_overlap = float(icfg["sw_overlap"])
+            sw_mode = icfg["sw_mode"]
+            amp_dtype = torch.bfloat16 if (member["use_amp"] and torch.cuda.is_bf16_supported()) else torch.float16
 
-                with torch.amp.autocast(
-                    device_type=self.device.type,
-                    dtype=torch.float16,
-                    enabled=self.use_amp,
-                ):
-                    logits = sliding_window_inference(
-                        x,
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=amp_dtype,
+                enabled=member["use_amp"],
+            ):
+                logits = sliding_window_inference(
+                    x,
+                    roi_size=roi_size,
+                    sw_batch_size=sw_batch_size,
+                    predictor=member["model"],
+                    overlap=sw_overlap,
+                    mode=sw_mode,
+                )
+                probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
+
+                if use_tta:
+                    x_flip = torch.flip(x, dims=[2])
+                    logits_flip = sliding_window_inference(
+                        x_flip,
                         roi_size=roi_size,
                         sw_batch_size=sw_batch_size,
-                        predictor=self.model,
+                        predictor=member["model"],
                         overlap=sw_overlap,
                         mode=sw_mode,
                     )
-                    probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
+                    probs_flip = (
+                        torch.flip(torch.softmax(logits_flip.float(), dim=1), dims=[2])[0]
+                        .cpu()
+                        .as_subclass(torch.Tensor)
+                    )
+                    probs = 0.5 * (probs + probs_flip)
 
-                    if use_tta:
-                        x_flip = torch.flip(x, dims=[2])
-                        logits_flip = sliding_window_inference(
-                            x_flip,
-                            roi_size=roi_size,
-                            sw_batch_size=sw_batch_size,
-                            predictor=self.model,
-                            overlap=sw_overlap,
-                            mode=sw_mode,
-                        )
-                        probs_flip = (
-                            torch.flip(torch.softmax(logits_flip.float(), dim=1), dims=[2])[0]
-                            .cpu()
-                            .as_subclass(torch.Tensor)
-                        )
-                        probs = 0.5 * (probs + probs_flip)
+            data["image"] = data["image"].cpu()
+            data_lin = dict(data)
+            data_lin["pred"] = MetaTensor(probs.clone())
+            inv_linear = np.asarray(member["post"](data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
 
-                data["image"] = data["image"].cpu()
-                data_lin = dict(data)
-                data_lin["pred"] = MetaTensor(probs.clone())
-                inv_linear = np.asarray(self.post(data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
-
-                data_near = dict(data)
-                data_near["pred"] = MetaTensor(probs.clone())
-                inv_nearest = np.asarray(self.post_nearest(data_near)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
-                return np.asarray(0.5 * inv_linear + 0.5 * inv_nearest, dtype=np.float32)
+            data_near = dict(data)
+            data_near["pred"] = MetaTensor(probs.clone())
+            inv_nearest = np.asarray(member["post_nearest"](data_near)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+            return np.asarray(0.5 * inv_linear + 0.5 * inv_nearest, dtype=np.float32)
         finally:
             if tmp_clip_dir is not None:
                 tmp_clip_dir.cleanup()
+
+    @torch.no_grad()
+    def predict_probability(
+        self,
+        input_path: str | Path,
+        _validate: bool = True,
+        tta: bool | None = None,
+        brain_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Return the voxel-wise WMH probability map on the ORIGINAL image grid (averaged across ensemble)."""
+        input_path = Path(input_path)
+        if not input_path.exists():
+            raise FileNotFoundError(f"Input NIfTI file not found: {input_path}")
+        nii_raw = nib.load(str(input_path))
+        if _validate:
+            validate_flair_volume(nii_raw)
+
+        with self._lock:
+            acc: np.ndarray | None = None
+            for member in self.members:
+                p = self._predict_member_probability(
+                    member, nii_raw, input_path, tta=tta, brain_mask=brain_mask
+                )
+                acc = p.copy() if acc is None else (acc + p)
+            assert acc is not None
+            if len(self.members) > 1:
+                acc /= float(len(self.members))
+            return np.asarray(acc, dtype=np.float32)
 
     def predict(
         self,

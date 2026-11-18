@@ -182,7 +182,7 @@ def format_markdown_table(by_scanner: dict[str, dict[str, Any]], overall: dict[s
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Evaluate trained WMH model across multi-scanner test sets.")
     p.add_argument("--data_dir", type=str, default="data/real/doi-10.34894-aecrsd/test")
-    p.add_argument("--checkpoint", type=str, default="checkpoints/best_model.pth")
+    p.add_argument("--checkpoint", type=str, nargs="+", default=["checkpoints/best_model.pth"])
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--threshold", type=float, default=0.42)
     p.add_argument("--min_voxels", type=int, default=3)
@@ -213,7 +213,8 @@ def main() -> None:
         for item in items:
             selected_pairs.append((scanner, item))
 
-    engine = WMHInferenceEngine(checkpoint_path=args.checkpoint, device=args.device)
+    ckpt_arg = args.checkpoint[0] if len(args.checkpoint) == 1 else args.checkpoint
+    engine = WMHInferenceEngine(checkpoint_path=ckpt_arg, device=args.device)
     if args.sw_batch_size is not None:
         engine.cfg["run"]["sw_batch_size"] = max(1, int(args.sw_batch_size))
 

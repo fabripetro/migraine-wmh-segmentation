@@ -88,7 +88,10 @@ def apply_overrides(cfg: dict, args: argparse.Namespace) -> dict:
     return cfg
 
 
-def train_one_epoch(model, loader, optimizer, loss_fn, scaler, device, use_amp, epoch, n_epochs) -> float:
+def train_one_epoch(
+    model, loader, optimizer, loss_fn, scaler, device, use_amp, epoch, n_epochs,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> float:
     """Run one training epoch and return the mean loss."""
     model.train()
     epoch_loss, steps = 0.0, 0
@@ -100,20 +103,25 @@ def train_one_epoch(model, loader, optimizer, loss_fn, scaler, device, use_amp, 
         if ignore_mask is not None:
             ignore_mask = ignore_mask.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             logits = model(images)
-            if ignore_mask is not None and bool((ignore_mask > 0).any()):
-                valid = (ignore_mask <= 0)
-                clamp_vals = torch.full_like(logits, -20.0)
-                clamp_vals[:, 0] = 20.0
-                logits_for_loss = torch.where(valid.expand_as(logits), logits, clamp_vals)
-            else:
-                logits_for_loss = logits
-            loss = loss_fn(logits_for_loss, labels)
-        # GradScaler prevents fp16 gradient underflow; it is a no-op when disabled.
+        # Compute ignore-mask clamping and DiceFocalLoss in float32 outside autocast.
+        logits_fp32 = logits.float()
+        if ignore_mask is not None and bool((ignore_mask > 0).any()):
+            valid = (ignore_mask <= 0)
+            clamp_vals = torch.full_like(logits_fp32, -12.0)
+            clamp_vals[:, 0] = 12.0
+            logits_for_loss = torch.where(valid.expand_as(logits_fp32), logits_fp32, clamp_vals)
+        else:
+            logits_for_loss = logits_fp32
+        loss = loss_fn(logits_for_loss, labels)
+        if not torch.isfinite(loss):
+            optimizer.zero_grad(set_to_none=True)
+            continue
+        # GradScaler is enabled only when float16 is used; no-op for bfloat16/float32.
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=12.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
         scaler.step(optimizer)
         scaler.update()
         epoch_loss += loss.item()
@@ -123,7 +131,10 @@ def train_one_epoch(model, loader, optimizer, loss_fn, scaler, device, use_amp, 
 
 
 @torch.no_grad()
-def validate(model, loader, device, use_amp, roi_size, sw_batch_size, overlap, sw_mode, n_classes) -> float:
+def validate(
+    model, loader, device, use_amp, roi_size, sw_batch_size, overlap, sw_mode, n_classes,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> float:
     """Whole-volume validation with sliding-window inference; returns the mean lesion Dice."""
     model.eval()
     dice_metric = DiceMetric(include_background=False, reduction="mean", ignore_empty=False)
@@ -132,7 +143,7 @@ def validate(model, loader, device, use_amp, roi_size, sw_batch_size, overlap, s
     for batch in tqdm(loader, desc="          [val]", leave=False, dynamic_ncols=True):
         images = batch["image"].to(device)
         labels = batch["label"].to(device)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             logits = sliding_window_inference(
                 images, roi_size, sw_batch_size, model, overlap=overlap, mode=sw_mode
             )
@@ -158,13 +169,20 @@ def main() -> None:
     set_seed(cfg["seed"])
 
     device = get_device(args.device)
-    use_amp = bool(cfg["training"]["amp"]) and device.type == "cuda"
+    amp_requested = bool(cfg["training"]["amp"]) and device.type == "cuda"
+    if amp_requested and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+        use_amp = True
+    else:
+        # Avoid float16 overflow in wide 3D InstanceNorm layers; use full float32 when bf16 is unavailable.
+        amp_dtype = torch.float32
+        use_amp = False
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
         logger.info("GPU: %s (%.1f GB)", torch.cuda.get_device_name(device),
                     torch.cuda.get_device_properties(device).total_memory / 1024**3)
-    logger.info("Mode=%s | device=%s | AMP=%s | patch=%s | batch=%d x %d patches",
-                cfg["run"]["mode"], device, use_amp, cfg["run"]["patch_size"],
+    logger.info("Mode=%s | device=%s | AMP=%s (%s) | patch=%s | batch=%d x %d patches",
+                cfg["run"]["mode"], device, use_amp, amp_dtype, cfg["run"]["patch_size"],
                 cfg["run"]["batch_size"], cfg["run"]["num_samples"])
 
     # ---- Data ----------------------------------------------------------------
@@ -186,7 +204,7 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=tcfg["learning_rate"], weight_decay=tcfg["weight_decay"])
     n_epochs = int(tcfg["epochs"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs, eta_min=1e-6)
-    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+    scaler = torch.amp.GradScaler(device.type, enabled=False)
 
     start_epoch, best_dice, best_epoch = 1, -1.0, 0
     if args.resume:
@@ -232,14 +250,18 @@ def main() -> None:
         t0 = time.time()
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        train_loss = train_one_epoch(model, train_loader, optimizer, loss_fn, scaler, device, use_amp, epoch, n_epochs)
+        train_loss = train_one_epoch(
+            model, train_loader, optimizer, loss_fn, scaler, device, use_amp, epoch, n_epochs, amp_dtype=amp_dtype
+        )
         lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
 
         val_dice = float("nan")
         if epoch % int(tcfg["val_interval"]) == 0 or epoch == n_epochs:
-            val_dice = validate(model, val_loader, device, use_amp, roi, cfg["run"]["sw_batch_size"],
-                                icfg["sw_overlap"], icfg["sw_mode"], cfg["model"]["out_channels"])
+            val_dice = validate(
+                model, val_loader, device, use_amp, roi, cfg["run"]["sw_batch_size"],
+                icfg["sw_overlap"], icfg["sw_mode"], cfg["model"]["out_channels"], amp_dtype=amp_dtype
+            )
             if val_dice > best_dice:
                 best_dice, best_epoch = val_dice, epoch
                 torch.save(checkpoint_payload(epoch, val_dice), out_dir / "best_model.pth")
