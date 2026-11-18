@@ -52,7 +52,12 @@ JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 BATCHES_ROOT = JOBS_ROOT / "batches"
 BATCHES_ROOT.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_CHECKPOINT = os.environ.get("WMH_CHECKPOINT_PATH", "checkpoints/best_model.pth")
+_PREFERRED_DEFAULT_CKPT = (
+    "checkpoints/best_model_segresnet.pth"
+    if Path("checkpoints/best_model_segresnet.pth").exists()
+    else "checkpoints/best_model.pth"
+)
+DEFAULT_CHECKPOINT = os.environ.get("WMH_CHECKPOINT_PATH", _PREFERRED_DEFAULT_CKPT)
 DEFAULT_DEVICE = os.environ.get("WMH_DEVICE", "auto")
 
 _ENGINE_LOCK = threading.Lock()
@@ -424,7 +429,7 @@ def _create_queued_job(
 async def analyze(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    prob_threshold: float = Form(0.5),
+    prob_threshold: float = Form(0.45),
     min_lesion_voxels: int = Form(3),
     skull_strip: bool = Form(False),
 ) -> AnalyzeQueueResponse:
@@ -564,7 +569,7 @@ def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusR
 async def submit_batch(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
-    prob_threshold: float = Form(0.5),
+    prob_threshold: float = Form(0.45),
     min_lesion_voxels: int = Form(3),
     skull_strip: bool = Form(False),
 ) -> BatchStatusResponse:

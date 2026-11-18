@@ -30,7 +30,7 @@ Drag and drop your files into the upload box (or click **`Load FLAIR NIfTI / DIC
 
 ### 2. Analysis Sensitivity & Viewer Controls (Optional)
 Before running analysis (or leave defaults):
-* **`Prob. Threshold`** *(default: `0.50`)*:
+* **`Prob. Threshold`** *(default: `0.45`)*:
   * **Lower (`0.35 – 0.42`)**: captures fainter punctate micro-lesions (recommended for migraine cohorts).
   * **Higher (`0.55 – 0.65`)**: filters out subtle imaging noise.
 * **`Min Lesion Size`** *(default: `3` vx)*: minimum cluster size kept after 3D connected-component filtering.

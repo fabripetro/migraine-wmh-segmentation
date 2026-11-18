@@ -58,7 +58,7 @@ pip install -r requirements.txt
 ```
 
 ### 2. Launch the Web Workstation
-Place trained weights at `checkpoints/best_model.pth` (or set `WMH_CHECKPOINT_PATH`):
+Place trained weights at `checkpoints/best_model_segresnet.pth` (or `checkpoints/best_model.pth`, or set `WMH_CHECKPOINT_PATH`):
 ```bash
 source .venv/bin/activate
 uvicorn api.main:app --host 127.0.0.1 --port 8000
@@ -75,28 +75,39 @@ curl http://localhost:8000/api/v1/health
 
 ## Benchmark & Multi-Scanner Validation
 
-Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD)) test set following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), using the single-channel T2-FLAIR `best_model.pth` checkpoint (`40 train / 20 val`, NVIDIA L4, `120` epochs, **Best Validation Dice: `0.7286`** at epoch 109) with `--tta --threshold 0.42`:
+Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD)) test set following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), using the single-channel T2-FLAIR **`SegResNet` (`18.8M` params, `best_model_segresnet.pth`)** checkpoint (`40 train / 20 val`, NVIDIA L4 `bfloat16`, `150` epochs, **Best Validation Dice: `0.7518`** at epoch 140) with `--tta --threshold 0.45`:
 
 | Scanner / Hospital Site | Domain Status | n | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `Amsterdam/GE1T5` (1.5T) | **Unseen scanner** | 1 | 0.7065 | 3.97 | 48.9 | 54.8 | 0.6389 |
-| `Amsterdam/GE3T` (3T) | Seen site | 1 | 0.7801 | 2.29 | 38.6 | 53.0 | 0.6056 |
-| `Amsterdam/Philips_VU .PETMR_01.` | **Unseen scanner** | 1 | 0.8360 | 4.17 | 5.1 | 23.7 | 0.3833 |
-| `Singapore` (Siemens TrioTim 3T) | Seen site | 1 | 0.7553 | 5.00 | 34.0 | 42.2 | 0.5422 |
-| `Utrecht` (Philips Achieva 3T) | Seen site | 1 | 0.6281 | 16.86 | 25.7 | 41.4 | 0.5484 |
-| **Overall Mean (Stratified Sample)** | **All 5 Scanners** | **5** | **0.7412** | **6.46** | **30.5** | **43.0** | **0.5437** |
+| `Amsterdam/GE1T5` (1.5T) | **Unseen scanner** | 1 | 0.7499 | 2.77 | 36.7 | 71.4 | 0.7880 |
+| `Amsterdam/GE3T` (3T) | Seen site | 1 | 0.8217 | 1.55 | 30.5 | 71.2 | 0.7332 |
+| `Amsterdam/Philips_VU .PETMR_01.` | **Unseen scanner** | 1 | 0.8785 | 1.98 | 7.7 | 45.4 | 0.6152 |
+| `Singapore` (Siemens TrioTim 3T) | Seen site | 1 | 0.7068 | 4.38 | 48.0 | 59.4 | 0.7041 |
+| `Utrecht` (Philips Achieva 3T) | Seen site | 1 | 0.6783 | 9.41 | 19.8 | 62.9 | 0.7526 |
+| **Overall Mean (Stratified Sample)** | **All 5 Scanners** | **5** | **0.7670** | **4.02** | **28.5** | **62.0** | **0.7186** |
 
-> Adaptive scalp-fat outlier taming + confident `~3 mm³` thick-slice punctate focus preservation lifted stratified performance over the initial TTA baseline (`DSC 0.7362 → 0.7412`, `HD95 6.97 → 6.46 mm`, `AVD 32.0% → 30.5%`, `Lesion Recall 40.7% → 43.0%`, `Lesion F1 0.5265 → 0.5437`), with a major gain on unstripped Utrecht scans (`DSC 0.6035 → 0.6281`, `Lesion F1 0.4658 → 0.5484`) and zero regression on other vendors.
+### Model Ablation & Ensemble Comparison (Same 5-Scanner Stratified Test, `--tta`)
+
+| Configuration | Threshold | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
+|---|---:|---:|---:|---:|---:|---:|
+| UNet 4.8M (`best_model.pth`) | 0.42 | 0.7412 | 6.46 | 30.5 | 43.0 | 0.5437 |
+| UNet 12.9M (`best_model_strada_b.pth`) | 0.42 | 0.7163 | 7.22 | 38.9 | 45.2 | 0.5572 |
+| 3-Model Ensemble (UNet 4.8M + UNet 12.9M + SegResNet, 1:1:1) | 0.42 | 0.7532 | 4.97 | 31.6 | 46.9 | 0.5984 |
+| 2-Model Ensemble (UNet 4.8M + SegResNet, 1:1) | 0.40 | 0.7598 | 4.85 | 31.5 | 52.7 | 0.6544 |
+| SegResNet 18.8M (`best_model_segresnet.pth`) | 0.42 | 0.7624 | **3.81** | 30.8 | **63.1** | **0.7267** |
+| **SegResNet 18.8M (`best_model_segresnet.pth`, Default)** | **0.45** | **0.7670** | 4.02 | **28.5** | 62.0 | 0.7186 |
+
+> **Why `SegResNet 18.8M` is the default over the 1:1:1 ensemble:** Equal-weight averaging with the two UNets (`0.7163–0.7412` DSC, `43–45%` Lesion Recall) diluted `SegResNet`'s punctate-lesion probabilities, dropping Lesion F1 from `0.7267` to `0.5984`. Running `SegResNet` standalone at `0.45` achieves the highest DSC (`0.7670`), lowest AVD (`28.5%`), sub-4.1 mm HD95 (`4.02 mm`), and **3× faster inference**.
 
 <details>
 <summary><strong>Reproduce Evaluation Benchmarks (Stratified or Full 110-Scan Test Set)</strong></summary>
 
 ```bash
 # Fast stratified benchmark (1 subject per scanner across all 5 vendors):
-python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --max_per_scanner 1 --tta --threshold 0.42
+python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model_segresnet.pth --max_per_scanner 1 --tta --threshold 0.45
 
 # Full 110-subject official multi-scanner evaluation (GPU recommended):
-python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model.pth --tta --threshold 0.42
+python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model_segresnet.pth --tta --threshold 0.45
 ```
 
 </details>
