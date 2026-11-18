@@ -90,11 +90,11 @@
       const nv = new window.niivue.Niivue({
         backColor: [0.035, 0.035, 0.043, 1.0],
         crosshairColor: [0.024, 0.714, 0.831, 0.85],
-        crosshairWidth: 1.0,
+        crosshairWidth: 0.7,
         loadingText: "",
         isColorbar: false,
         dragAndDropEnabled: false,
-        show3Dcrosshair: true,
+        show3Dcrosshair: false,
         isRadiologicalConvention: false,
       });
       nv.onLocationChange = (loc) => {
@@ -382,10 +382,10 @@
         state.nv.removeVolume(state.nv.volumes[1]);
       }
       await state.nv.addVolumeFromUrl({
-        url: `/api/v1/jobs/${jobId}/mask?t=${Date.now()}`,
+        url: `/api/v1/jobs/${jobId}/mask?viewer=1&t=${Date.now()}`,
         name: "wmh_mask.nii.gz",
         colormap: "red",
-        cal_min: 0.5,
+        cal_min: 0.15,
         cal_max: 1.0,
         opacity: overlayOpacity,
       });
@@ -519,16 +519,16 @@
       await ensureNiiVueAttached();
       await state.nv.loadVolumes([
         {
-          url: `/api/v1/jobs/${jobId}/input`,
+          url: `/api/v1/jobs/${jobId}/input?viewer=1`,
           name: origName,
           colormap: "gray",
           opacity: 1.0,
         },
         {
-          url: `/api/v1/jobs/${jobId}/mask?t=${Date.now()}`,
+          url: `/api/v1/jobs/${jobId}/mask?viewer=1&t=${Date.now()}`,
           name: "wmh_mask.nii.gz",
           colormap: "red",
-          cal_min: 0.5,
+          cal_min: 0.15,
           cal_max: 1.0,
           opacity: overlayOpacity,
         },
@@ -810,7 +810,7 @@
       dom.toggleCrosshairBtn.textContent = state.crosshairOn ? "Crosshair: On" : "Crosshair: Off";
       dom.toggleCrosshairBtn.classList.toggle("toggle-btn-active", state.crosshairOn);
       if (state.nv && state.nvAttached) {
-        state.nv.opts.crosshairWidth = state.crosshairOn ? 1.0 : 0.0;
+        state.nv.opts.crosshairWidth = state.crosshairOn ? 0.7 : 0.0;
         state.nv.drawScene();
       }
     });

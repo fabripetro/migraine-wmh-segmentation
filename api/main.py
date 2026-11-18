@@ -20,6 +20,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Respons
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+import nibabel as nib
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -779,25 +780,44 @@ async def export_batch_csv(batch_id: str) -> Response:
     )
 
 
+def _ensure_canonical_ras_nifti(src_path: Path, dst_path: Path) -> Path:
+    """Return a canonical RAS NIfTI path for WebGL viewing, caching at dst_path when reorientation is needed."""
+    img = nib.load(str(src_path))
+    if nib.aff2axcodes(img.affine) == ("R", "A", "S"):
+        return src_path
+    if dst_path.exists() and dst_path.stat().st_mtime >= src_path.stat().st_mtime:
+        return dst_path
+    canon = nib.as_closest_canonical(img)
+    canon.set_sform(canon.affine, code=1)
+    canon.set_qform(canon.affine, code=1)
+    nib.save(canon, str(dst_path))
+    return dst_path
+
+
 @app.get("/api/v1/jobs/{job_id}/input")
-async def get_job_input(job_id: str) -> FileResponse:
-    """Download or stream the original uploaded NIfTI volume."""
+async def get_job_input(job_id: str, viewer: bool = False) -> FileResponse:
+    """Download or stream the original uploaded NIfTI volume (or canonical RAS for WebGL viewer)."""
     state = _load_job_state(job_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     input_path = Path(state["input_path"])
     if not input_path.exists():
         raise HTTPException(status_code=404, detail="Input volume not found.")
-    media = "application/gzip" if input_path.name.endswith(".gz") else "application/octet-stream"
+    serve_path = (
+        _ensure_canonical_ras_nifti(input_path, input_path.parent / "viewer_input.nii.gz")
+        if viewer
+        else input_path
+    )
+    media = "application/gzip" if serve_path.name.endswith(".gz") else "application/octet-stream"
     return FileResponse(
-        path=str(input_path),
+        path=str(serve_path),
         media_type=media,
-        filename=state.get("original_filename") or input_path.name,
+        filename=state.get("original_filename") or serve_path.name,
     )
 
 
 @app.get("/api/v1/jobs/{job_id}/mask")
-async def get_job_mask(job_id: str) -> FileResponse:
+async def get_job_mask(job_id: str, viewer: bool = False) -> FileResponse:
     """Download or stream the predicted WMH binary mask (.nii.gz)."""
     state = _load_job_state(job_id)
     if state is None:
@@ -805,8 +825,13 @@ async def get_job_mask(job_id: str) -> FileResponse:
     mask_path = Path(state["mask_path"])
     if not mask_path.exists():
         raise HTTPException(status_code=404, detail="Predicted mask is not ready yet.")
+    serve_path = (
+        _ensure_canonical_ras_nifti(mask_path, mask_path.parent / "viewer_mask.nii.gz")
+        if viewer
+        else mask_path
+    )
     return FileResponse(
-        path=str(mask_path),
+        path=str(serve_path),
         media_type="application/gzip",
         filename=f"wmh_mask_{job_id[:8]}.nii.gz",
         headers={"Cache-Control": "no-store"},
