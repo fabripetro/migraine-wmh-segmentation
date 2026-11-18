@@ -1,259 +1,183 @@
-# 🧠 Migraine WMH Segmentation
+# 🧠 NeuroWMH — Migraine WMH Segmentation
 
-**End-to-end 3D deep learning platform for automatic segmentation of White Matter Hyperintensities (WMH) on T2-FLAIR MRI, quantitative clinical-research biomarkers, 60 FPS WebGL visualization (NiiVue), and automated PDF reporting.**
+**End-to-end 3D deep learning platform for automated segmentation of White Matter Hyperintensities (WMH) on T2-FLAIR MRI, quantitative clinical-research biomarkers, 60 FPS WebGL2 visualization, and automated PDF reporting.**
 
-Built with **PyTorch** + **MONAI**, `nibabel`, `cc3d`, **FastAPI**, **NiiVue (WebGL2)**, **ReportLab / Matplotlib**, and **Docker** (with backward-compatible **Streamlit** support). Runs on CPU, low-VRAM laptop GPUs (GTX 1050, 4 GB), and Google Colab.
+> 🤖 **Personal Project — Built with AI Agents ([Google Antigravity](https://antigravity.google/))**  
+> This repository is a **personal portfolio & research project** designed, implemented, debugged, and documented end-to-end using **AI coding agents (Google Antigravity)** across deep learning training, medical image coordinate geometry (DICOM LPS+ ↔ NIfTI RAS+), backend APIs, WebGL visualization, and quantitative validation.
 
----
-
-## Table of contents
-1. [Clinical background](#1-clinical-background)
-2. [What the system does](#2-what-the-system-does)
-3. [Architecture](#3-architecture)
-4. [Project structure](#4-project-structure)
-5. [Installation](#5-installation)
-6. [Training on real data & Colab](#6-training-on-real-data--colab)
-7. [Benchmark results & clinical validation](#7-benchmark-results--clinical-validation)
-8. [Web application (FastAPI + WebGL NiiVue)](#8-web-application-fastapi--webgl-niivue)
-9. [Docker deployment](#9-docker-deployment)
-10. [Inference & quantitative biomarkers](#10-inference--quantitative-biomarkers)
-11. [Legacy Streamlit dashboard](#11-legacy-streamlit-dashboard)
-12. [Configuration](#12-configuration)
-13. [Design choices](#13-design-choices)
-14. [Limitations & roadmap](#14-limitations--roadmap)
-15. [Medical disclaimer](#15-medical-disclaimer)
+> 📖 **End-User / Clinician Guide:** Looking for a non-technical walkthrough on how to upload hospital DICOM/NIfTI scans, inspect 3D lesions, run QC, and export PDF reports? See **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
 ---
 
-## 1. Clinical background
+## Highlights at a Glance
 
-**White Matter Hyperintensities** are small areas of high signal in the cerebral white matter on T2-weighted and
-**FLAIR** (Fluid-Attenuated Inversion Recovery) MRI. FLAIR nulls the signal of the cerebrospinal fluid, so
-periventricular and deep lesions stand out as bright spots against the grey-ish white matter.
+| Capability | Details |
+|---|---|
+| **Direct Hospital DICOM + NIfTI** | Accepts `.nii` / `.nii.gz`, raw **hospital DICOM `.zip` archives**, or **multi-slice `.dcm`/`.dicom`/`.ima` uploads** — auto-detects the T2-FLAIR series via DICOM tags & physics (`TI`, `TR`, `TE`), converts **LPS+ → RAS+**, and strips PHI headers without external `dcm2niix` binaries. |
+| **3D Deep Learning Engine** | Residual 3D **UNet** (~4.8M params) / **SegResNet** via **PyTorch + MONAI**, sliding-window inference, sagittal-flip TTA, and hybrid trilinear + nearest native-grid probability inversion. |
+| **Neuroimaging Biomarkers** | Physical volume ($\|\det A_{3\times3}\|$), **Periventricular (`PWMH`) vs. Deep (`DWMH`)** compartmentalization, normalized brain load (`%`), hemispheric asymmetry (`L`/`R`/`AI`), and optional **HD-BET** / Otsu skull-stripping. |
+| **Interactive PACS Web Studio** | **FastAPI** async worker + **NiiVue WebGL2** 3D/MPR viewer (`Axial`, `Coronal`, `Sagittal`, `3D Volume`) + **Human-in-the-Loop QC** (click to focus on any lesion, uncheck false positives to recompute volumes & PDF live). |
+| **Batch & FAIR Exports** | Process multi-patient cohorts or hospital archives in queue, download **`.pdf` clinical reports**, **`.nii.gz` binary masks**, **`.json` provenance**, and BIDS-ready **`.csv` statistical tables**. |
 
-**Why migraine?**
-- Population and case-control studies (e.g. the CAMERA study, meta-analyses by Kruit et al. and Bashir et al.)
-  report that people with migraine, **especially migraine with aura**, have a higher prevalence and burden of
-  deep WMH than controls.
-- Migraine-related WMH are typically **small, punctate, multiple and located in the deep/subcortical white matter**,
-  often in the frontal lobes. This makes manual counting and volumetry slow, operator-dependent and poorly reproducible.
-- The visual **Fazekas scale** is coarse; **quantitative biomarkers** (lesion count, total lesion load in mm³,
-  lesion size distribution) are better suited to longitudinal follow-up and research.
+---
 
-**Technical challenge:** lesions occupy a tiny fraction of the brain (often < 0.1 % of the voxels), creating an
-extreme class imbalance; many lesions are only a few voxels in size, so false positives from noise must be filtered
-without deleting true micro-lesions.
-
-## 2. What the system does
-
-| Step | Description |
-|------|-------------|
-| **Input** | 3D T2-FLAIR volume in NIfTI (`.nii` / `.nii.gz`) |
-| **Preprocessing** | Reorientation to **RAS**, resampling to **1 × 1 × 1 mm**, z-score normalisation on brain voxels |
-| **Segmentation** | 3D **residual UNet** (or **SegResNet**) with patch-based **sliding-window inference** |
-| **Post-processing** | Inverse resampling to the native grid, **3D connected components (cc3d, 26-connectivity)**, removal of small clusters (default < 3 voxels) |
-| **Output** | Binary mask `.nii.gz` preserving the **original affine** + JSON biomarkers + multiplanar PDF report |
-| **Visualization** | Hardware-accelerated **NiiVue WebGL2** multiplanar viewer (Axial, Coronal, Sagittal, 3D) with real-time overlay opacity & lesion jump |
-
-## 3. Architecture
+## How It Works
 
 ```mermaid
 flowchart LR
-    A["FLAIR .nii / .nii.gz"] --> B["FastAPI POST /api/v1/analyze"]
-    B --> C["BackgroundTasks Worker (/tmp/wmh_jobs)"]
-    C --> D["WMHInferenceEngine (RAS -> 1mm -> Sliding Window -> Invertd -> cc3d)"]
+    A["Hospital DICOM (.zip / .dcm)<br/>or NIfTI (.nii / .nii.gz)"] --> B["dicom_utils<br/>(Auto-FLAIR + LPS→RAS+ + Anon)"]
+    B --> C["FastAPI Worker<br/>(/analyze or /batch)"]
+    C --> D["WMHInferenceEngine<br/>(RAS → 1mm → Sliding Window → Invertd → cc3d)"]
     D --> E["mask.nii.gz + Summary & Lesion JSON"]
-    D --> F["Matplotlib + ReportLab PDF Generator (Axial/Coronal/Sagittal + Tables)"]
-    E --> G["WebGL Frontend (NiiVue + Tailwind + Lesion Inventory)"]
+    D --> F["Multiplanar ReportLab PDF"]
+    E --> G["NiiVue WebGL2 Studio + Live QC Filter"]
     F --> G
 ```
 
-**Network (default):** MONAI `UNet`, 5 levels (16-32-64-128-256 channels), stride-2 down-sampling, 2 residual units
-per block, instance normalisation, dropout 0.1, ~4.8 M parameters, 2 output channels (background / WMH).
+---
 
-**Loss:** `DiceFocalLoss(to_onehot_y=True, softmax=True)`. The Dice term optimises overlap directly and is insensitive
-to the background size; the Focal term down-weights easy background voxels and focuses on hard, small lesions.
+## Quick Start
 
-**Voxel volume:** computed from the affine as |det(A₃ₓ₃)| — robust to anisotropic, oblique or flipped acquisitions
-(not just the product of header `pixdim`).
-
-## 4. Project structure
-
-```
-migraine-wmh-segmentation/
-├── api/
-│   ├── __init__.py
-│   ├── main.py                 # FastAPI app, BackgroundTasks job queue, static SPA & REST endpoints
-│   ├── report.py               # 3-plane RAS+ Matplotlib orthogonal figures + ReportLab PDF builder
-│   └── schemas.py              # Pydantic v2 response & biomarker schemas
-├── frontend/
-│   ├── index.html              # Dark-mode Tailwind SPA + NiiVue WebGL2 viewport
-│   ├── app.js                  # Drag & drop upload, polling, NiiVue volume rendering, lesion jump
-│   └── style.css               # Custom dark theme & WebGL canvas layout
-├── app/
-│   ├── __init__.py
-│   ├── app.py                  # Streamlit dashboard refactored to use WMHInferenceEngine
-│   └── dashboard.py            # Backward-compatible Streamlit entrypoint delegating to app/app.py
-├── configs/
-│   └── config.yaml             # Hyper-parameters + debug/full execution profiles
-├── notebooks/
-│   └── colab_training.ipynb    # Colab: clone, mount Drive, train on WMH Challenge, save weights
-├── src/
-│   ├── __init__.py
-│   ├── utils.py                # Config loading, seeding, device, logging
-│   ├── generate_dummy_data.py  # Synthetic FLAIR + lesion masks with realistic affine
-│   ├── dataset.py              # MONAI transforms, subject discovery, data loaders
-│   ├── model.py                # UNet / SegResNet factory
-│   ├── train.py                # Training CLI (AMP, DiceFocal, sliding-window validation)
-│   ├── evaluate.py             # Official MICCAI WMH Challenge multi-scanner evaluation suite
-│   ├── inference_engine.py     # Standalone WMHInferenceEngine (framework-independent core)
-│   └── inference.py            # Legacy CLI inference module
-├── checkpoints/                # best_model.pth (keep weights here)
-├── Dockerfile                  # Lightweight CPU PyTorch + FastAPI container image
-├── docker-compose.yml          # Port 8000 service mounting ./checkpoints
-├── .dockerignore
-├── requirements.txt
-└── README.md
-```
-
-## 5. Installation
-
-Requirements: Python **3.11+**, optionally an NVIDIA GPU with CUDA.
+### 1. Install
+Requires **Python 3.11+** (runs on CPU, low-VRAM laptop GPUs such as GTX 1050 4 GB, or Google Colab GPU).
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install --upgrade pip
 
-# PyTorch: pick the wheel matching your GPU (or CPU wheel):
-# Pascal GPUs such as the GTX 1050 (sm_61) are supported by CUDA 12.6 wheels:
+# Pick PyTorch matching your CUDA version (or standard CPU wheel):
 pip install torch --index-url https://download.pytorch.org/whl/cu126
-
 pip install -r requirements.txt
 ```
 
-## 6. Training on real data & Colab
+### 2. Launch the Web App (Recommended)
+Ensure trained weights are at `checkpoints/best_model.pth` (or set `WMH_CHECKPOINT_PATH`):
 
-The benchmark dataset used is the **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD), 60 multi-centre subjects from 3 hospital sites and distinct MRI scanners, with manual expert annotations).
-
-### Data layout
-```
-data/real/doi-10.34894-aecrsd/training/
-├── Utrecht/ (Philips Achieva 3T)
-│   └── 49/ ── pre/FLAIR.nii.gz, wmh.nii.gz
-├── Singapore/ (Siemens TrioTim 3T)
-│   └── 62/ ── pre/FLAIR.nii.gz, wmh.nii.gz
-└── Amsterdam/ (GE Signa HDxt 1.5T / GE3T 3T)
-    └── GE3T/100/ ── pre/FLAIR.nii.gz, wmh.nii.gz
-```
-> Label value mapping: in the WMH Challenge, `1` corresponds to White Matter Hyperintensities, while `2` represents other pathologies (e.g., stroke/infarcts). The dataset pipeline automatically filters labels (`BinarizeLabel`), keeping strictly `label == 1` and excluding `2`.
-
-### Training on Google Colab (`--mode full`)
-Use [`notebooks/colab_training.ipynb`](notebooks/colab_training.ipynb) or run:
 ```bash
-python src/train.py --mode full \
-    --data_dir data/real/doi-10.34894-aecrsd/training \
-    --epochs 120 \
-    --model unet \
-    --output_dir checkpoints
+source .venv/bin/activate
+uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+Open **`http://localhost:8000`** in your browser. *(For clinical usage instructions, see [`USER_GUIDE.md`](USER_GUIDE.md)).*
+
+### 3. Docker Deployment (CPU Production Container)
+```bash
+docker compose up --build       # mounts ./checkpoints read-only and exposes port 8000
+curl http://localhost:8000/api/v1/health
 ```
 
 ---
 
-## 7. Benchmark results & clinical validation
+## Clinical Background
 
-The 3D residual U-Net architecture was trained on the real multi-centre dataset on Google Colab (NVIDIA L4 GPU, 120 epochs, mixed precision AMP):
+**White Matter Hyperintensities (WMH)** appear as bright foci on T2-FLAIR MRI where cerebrospinal fluid is nulled. Studies (e.g., CAMERA; Kruit et al., *JAMA* 2004; Bashir et al., *Neurology* 2013) link **migraine (especially with aura)** to an elevated burden of **small, punctate, deep/subcortical WMH (`DWMH`)**.
 
-- **Dataset split**: 60 multi-site subjects (40 train / 20 validation, subject-level split).
-- **Patch size & batch**: $96 \times 96 \times 96$ voxels, patch-balanced sampling (2 lesion : 1 background).
-- **Optimization**: AdamW ($\text{lr} = 10^{-3}$, cosine annealing decay), `DiceFocalLoss(squared_pred=True, include_background=False)`.
-- **Best Validation Dice**: **0.7286** (reached at epoch 109).
+Manual counting is slow and operator-dependent, while the visual Fazekas scale is coarse. Automating 3D volumetry solves an extreme class-imbalance problem (< 0.1% lesion voxels) while preserving tiny punctate clusters.
 
-### Multi-Scanner Test Evaluation (`src/evaluate.py`)
+---
 
-Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** test cohort following Kuijf et al. (*IEEE TMI*, 2019), masking out ground-truth label `2` ("other pathology"), using sagittal-flip TTA (`--tta`), hybrid trilinear + nearest native-grid inversion, intracranial brain masking, physical-volume-aware dust filtering (`>= 4.5 mm^3` on thick-slice grids), and `threshold=0.42`. Stratified sample (`n = 1` per scanner across all 5 test scanners, including 2 **unseen** scanners not present in training):
+## Benchmark & Validation Results
 
-| Scanner / Site | Status | n | DSC | HD95 (mm) | AVD (%) | Lesion Recall (%) | Lesion F1 |
+Evaluated on the **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD), multi-centre cohort across seen & unseen MRI scanners):
+
+* **Training Setup (v2.1 baseline checkpoint)**: 3D residual U-Net trained on NVIDIA L4 (Google Colab, 120 epochs, AMP, 96³ patches, 40 train / 20 val split) → **Best Validation Dice: `0.7286`** (epoch 109).
+* **Multi-Scanner Test Protocol (`src/evaluate.py`)**: Official challenge evaluation following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), with sagittal-flip TTA (`--tta`), hybrid native-grid probability inversion, intracranial masking, physical-volume dust filtering (`>= 4.5 mm³`), and `threshold=0.42`:
+
+| Scanner / Site | Status | n | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `Utrecht` (Philips Achieva 3T) | Seen site | 1 | 0.6035 | 18.47 | 33.5 | 32.9 | 0.4658 |
 | `Singapore` (Siemens TrioTim 3T) | Seen site | 1 | 0.7553 | 5.94 | 33.8 | 39.1 | 0.5319 |
 | `Amsterdam/GE3T` (GE 3T) | Seen site | 1 | 0.7802 | 2.29 | 38.6 | 53.0 | 0.6213 |
 | `Amsterdam/GE1T5` (GE Signa 1.5T) | **Unseen scanner** | 1 | 0.7062 | 3.97 | 49.0 | 54.8 | 0.6301 |
 | `Amsterdam/Philips_VU .PETMR_01.` | **Unseen scanner** | 1 | 0.8360 | 4.17 | 5.1 | 23.7 | 0.3833 |
-| **Overall Mean (Stratified Sample)** | **All 5 scanners** | **5** | **0.7362** | **6.97** | **32.0** | **40.7** | **0.5265** |
+| **Mean (Stratified Sample)** | **All 5 scanners** | **5** | **0.7362** | **6.97** | **32.0** | **40.7** | **0.5265** |
 
-*(Compared to the raw baseline without TTA, intracranial masking, and hybrid inversion: `HD95` dropped from `19.70 mm` to `6.97 mm`, `Lesion Recall` rose from `30.8%` to `40.7%`, and `Lesion F1` rose from `0.4441` to `0.5265`.)*
+*(Compared to raw inference without TTA/intracranial masking/hybrid inversion, HD95 improved from `19.70 mm` to `6.97 mm` and Lesion F1 from `0.4441` to `0.5265`.)*
 
-Reproduce on the full 110-subject test set (recommended on GPU) or stratified subset:
+Reproduce evaluation locally:
 ```bash
+# Stratified fast benchmark (1 scan per scanner):
+python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --max_per_scanner 1 --tta --threshold 0.42
+
 # Full 110-subject multi-scanner evaluation:
 python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model.pth --tta --threshold 0.42
-
-# Fast stratified benchmark (1 subject per scanner):
-python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --max_per_scanner 1 --tta --threshold 0.42
 ```
 
 ---
 
-## 8. Web application (FastAPI + WebGL NiiVue)
+## Training Pipeline (including Colab & Strada B Upgrades)
 
-Ensure your trained weights are placed at `checkpoints/best_model.pth` (or set `WMH_CHECKPOINT_PATH`).
+`configs/config.yaml` and `src/dataset.py` + `src/train.py` include upgraded single-channel FLAIR training safeguards while staying **100% backward-compatible** with existing checkpoints:
 
-### Start locally
+* **Non-zero percentile winsorization** (`clip_percentiles: [1.0, 99.5]`): stabilizes z-score normalization against scanner-specific bright scalp fat outliers (applied automatically only when present in checkpoint/config).
+* **Dedicated `ignore_mask` for non-WMH pathology** (`ignore_label_value: 2`): WMH Challenge label `2` (stroke/infarcts) is excluded from `DiceFocalLoss` (`lambda_focal: 2.0`) and validation `DiceMetric` without distorting foreground patch sampling.
 
 ```bash
-source .venv/bin/activate
-uvicorn api.main:app --host 0.0.0.0 --port 8000
+# Full training (GPU / Google Colab — see notebooks/colab_training.ipynb):
+python src/train.py --mode full --data_dir data/real/doi-10.34894-aecrsd/training --epochs 120 --model unet --output_dir checkpoints
+
+# Fast CPU/4GB VRAM smoke test on synthetic scans:
+python src/generate_dummy_data.py
+python src/train.py --data_dir data/synthetic --epochs 2 --mode debug
 ```
 
-Then open **http://localhost:8000** in your browser.
+---
 
-### REST API Endpoints (`api/main.py`)
+## Project Structure
+
+```
+migraine-wmh-segmentation/
+├── api/
+│   ├── main.py                 # FastAPI server, async queue, DICOM/NIfTI ingestion & REST endpoints
+│   ├── report.py               # 3-plane RAS+ Matplotlib orthogonal figures + ReportLab PDF builder
+│   └── schemas.py              # Pydantic v2 biomarker & provenance contracts
+├── frontend/
+│   ├── index.html              # Dark-mode PACS SPA + NiiVue WebGL2 viewport
+│   ├── app.js                  # Multi-format dropzone (NIfTI/DICOM/.zip), live QC filter, lesion jump
+│   └── style.css               # Custom workstation layout
+├── src/
+│   ├── dicom_utils.py          # Pure-Python DICOM Part 10 reader/writer, auto-FLAIR selector, LPS→RAS+
+│   ├── inference_engine.py     # Standalone WMHInferenceEngine (RAS, TTA, HD-BET fallback, cc3d, biomarkers)
+│   ├── dataset.py              # MONAI transforms, percentile clipping, ignore_mask, DataLoaders
+│   ├── model.py                # 3D UNet / SegResNet factory
+│   ├── train.py                # AMP + DiceFocal + masked-loss training loop
+│   ├── evaluate.py             # Official MICCAI WMH Challenge evaluation suite
+│   ├── generate_dummy_data.py  # Synthetic FLAIR + lesion phantom generator
+│   └── utils.py                # Config loading, logging, seeding, device selection
+├── app/                        # Legacy Streamlit inspection UI (delegates to WMHInferenceEngine)
+├── configs/config.yaml         # Model, data, loss & inference hyperparameters
+├── notebooks/colab_training.ipynb
+├── checkpoints/                # Place best_model.pth here
+├── USER_GUIDE.md               # Non-technical User Guide for clinicians & researchers
+├── Dockerfile & docker-compose.yml
+└── requirements.txt
+```
+
+---
+
+## Technical Reference (API, Python SDK & Config)
+
+<details>
+<summary><strong>REST API Endpoints (<code>api/main.py</code>)</strong></summary>
 
 | Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Serves the NiiVue WebGL SPA (`frontend/index.html`) |
-| `GET` | `/static/*` | Serves static assets from `frontend/` |
-| `GET` | `/api/v1/health` | Returns `{"status": "ok", "device": str, "model_loaded": bool}` |
-| `POST` | `/api/v1/analyze` | Accepts multipart `file` (`.nii`/`.nii.gz`), `prob_threshold`, `min_lesion_voxels`, `skull_strip` -> `{"job_id": str, "status": "queued"}` |
-| `GET` | `/api/v1/jobs/{job_id}` | Polls job state (`queued` \| `processing` \| `completed` \| `failed`) and returns biomarker `result` |
-| `POST` | `/api/v1/jobs/{job_id}/filter` | Human-in-the-Loop QC: filters approved lesion IDs and regenerates mask, summary biomarkers, and PDF report |
-| `POST` | `/api/v1/batch` | Submits multiple NIfTI scans or a BIDS `.zip` archive for sequential cohort batch analysis |
-| `GET` | `/api/v1/batch/{batch_id}` | Polls cohort batch progress and per-subject biomarker summaries |
-| `GET` | `/api/v1/batch/{batch_id}/export.csv` | Downloads a BIDS-ready cohort statistical CSV with FAIR provenance columns |
-| `GET` | `/api/v1/jobs/{job_id}/input` | Streams original uploaded NIfTI volume |
-| `GET` | `/api/v1/jobs/{job_id}/mask` | Downloads predicted binary WMH mask (`.nii.gz`) |
-| `GET` | `/api/v1/jobs/{job_id}/report.pdf` | Downloads quantitative PDF report with Axial, Coronal & Sagittal overlays |
+|---|---|---|
+| `GET` | `/` | NiiVue WebGL2 SPA (`frontend/index.html`) |
+| `GET` | `/api/v1/health` | `{"status": "ok", "device": str, "model_loaded": bool}` |
+| `POST` | `/api/v1/analyze` | Single-exam upload (`.nii`, `.nii.gz`, or single-study DICOM `.zip`) |
+| `GET` | `/api/v1/jobs/{job_id}` | Poll job state & quantitative biomarker payload |
+| `POST` | `/api/v1/jobs/{job_id}/filter` | Human-in-the-Loop QC: approve lesion IDs & regenerate mask + PDF |
+| `POST` | `/api/v1/batch` | Multi-subject NIfTI, BIDS/DICOM `.zip`, or multi-slice `.dcm`/`.dicom`/`.ima` batch |
+| `GET` | `/api/v1/batch/{batch_id}` | Poll cohort queue progress |
+| `GET` | `/api/v1/batch/{batch_id}/export.csv` | BIDS-ready cohort statistical CSV with provenance |
+| `GET` | `/api/v1/jobs/{job_id}/input` | Original / reconstructed RAS+ FLAIR NIfTI stream |
+| `GET` | `/api/v1/jobs/{job_id}/mask` | Download predicted binary mask (`.nii.gz`) |
+| `GET` | `/api/v1/jobs/{job_id}/report.pdf` | Download 3-plane quantitative PDF report |
 
----
+</details>
 
-## 9. Docker deployment
-
-Build and run the lightweight CPU production container via Docker Compose (mounts `./checkpoints` read-only and exposes port `8000`):
-
-```bash
-docker compose up --build
-```
-
-Or run in detached mode:
-
-```bash
-docker compose up -d --build
-```
-
-Verify health:
-
-```bash
-curl http://localhost:8000/api/v1/health
-```
-
-Open **http://localhost:8000** to access NeuroWMH Studio.
-
----
-
-## 10. Inference & quantitative biomarkers
-
-### Python Engine API (`src/inference_engine.py`)
+<details>
+<summary><strong>Python Engine SDK & JSON Output Contract (<code>src/inference_engine.py</code>)</strong></summary>
 
 ```python
 from src.inference_engine import WMHInferenceEngine
@@ -269,7 +193,7 @@ print(result["summary"])
 print(result["lesions"])
 ```
 
-Returned contract structure:
+Example output structure:
 ```json
 {
   "summary": {
@@ -296,96 +220,55 @@ Returned contract structure:
       "id": 1,
       "voxels": 3884,
       "volume_mm3": 11652.008,
-      "centroid_mm": [-10.86, 6.94, 46.07],
       "centroid_ras_mm": [-10.86, 6.94, 46.07],
-      "centroid_vox": [147.0, 124.0, 30.0],
       "location": "PWMH",
       "hemisphere": "Left",
       "ventricle_dist_mm": 3.32,
-      "left_volume_mm3": 11652.008,
-      "right_volume_mm3": 0.0,
       "approved": true
     }
   ],
   "provenance": {
     "checkpoint_path": "best_model.pth",
-    "checkpoint_sha256": "...",
     "model_architecture": "unet",
     "prob_threshold": 0.5,
     "min_lesion_voxels": 3,
-    "voxel_spacing_mm": [1.0, 1.0, 3.0],
-    "skull_strip": false,
-    "skull_strip_method": "morphological",
-    "qc_filtered": false,
-    "approved_lesion_ids": [1],
-    "timestamp_utc": "2026-11-17T20:00:00Z"
+    "qc_filtered": false
   }
 }
 ```
 
-### Legacy CLI inference
+</details>
 
-```bash
-python src/generate_dummy_data.py
-python src/inference.py --input data/synthetic/subject_001/flair.nii.gz --checkpoint checkpoints/best_model.pth --output_dir outputs/
-```
+<details>
+<summary><strong>Configuration, Legacy Streamlit & CLI Tools</strong></summary>
 
----
+* **Hyperparameters (`configs/config.yaml`)**: `data` (`wmh_label_value`, `ignore_label_value`, `clip_percentiles`, `target_spacing`), `augmentation`, `model`, `training` (`lambda_dice`, `lambda_focal`), `inference`, `modes` (`debug`/`full`).
+* **Legacy CLI inference**:
+  ```bash
+  python src/inference.py --input data/synthetic/subject_001/flair.nii.gz --checkpoint checkpoints/best_model.pth --output_dir outputs/
+  ```
+* **Legacy Streamlit dashboard**:
+  ```bash
+  streamlit run app/app.py
+  ```
 
-## 11. Legacy Streamlit dashboard
-
-The Streamlit inspection dashboard remains available and is powered by `WMHInferenceEngine`:
-
-```bash
-streamlit run app/app.py
-# or backward-compatible entrypoint:
-streamlit run app/dashboard.py
-```
+</details>
 
 ---
 
-## 12. Configuration
+## Current Limitations & Future Roadmap
 
-All model and inference settings live in [`configs/config.yaml`](configs/config.yaml):
-
-| Section | Main keys |
-|---------|-----------|
-| `data` | `data_dir`, `image_glob`, `label_name`, `wmh_label_value`, `val_fraction`, `target_spacing` [1,1,1], `cache_rate` |
-| `augmentation` | `pos_neg_ratio` [2,1], flip / rotation / intensity probabilities |
-| `model` | `name` (`unet`/`segresnet`), channels, strides, residual units, norm, dropout |
-| `training` | `learning_rate`, `weight_decay`, `epochs`, `amp`, Dice/Focal weights, `output_dir` |
-| `inference` | `sw_overlap`, `sw_mode`, `min_lesion_voxels` (3), `connectivity` (26), load thresholds |
-| `modes` | `debug` / `full` profiles: `patch_size`, `batch_size`, `num_samples`, `sw_batch_size`, `epochs` |
-
-## 13. Design choices
-
-- **Decoupled `WMHInferenceEngine`** keeps PyTorch/MONAI/cc3d execution completely independent of Streamlit or FastAPI.
-- **Native-grid hybrid probability inversion** blends trilinear and nearest-neighbour `Invertd` outputs back onto the native voxel grid before thresholding, preserving smooth boundaries on confluent lesions as well as peak probabilities on single-slice punctate lesions on thick-slice (3 mm) clinical scans.
-- **Physical-volume-aware `cc3d.dust` + 26-connectivity** removes isolated noise clusters while adapting to thick-slice grids and computing physical volumes via $|\det(A_{3\times3})|$.
-- **Self-contained checkpoints** store the training config so inference always reproduces the exact preprocessing.
-
-## 14. Limitations & roadmap
-
-- **Implemented**: HD-BET skull-stripping (with p85-clipped Otsu + cranial-vault morphological fallback), periventricular vs. deep white matter compartmentalization (`PWMH <= 10 mm` vs. `DWMH > 10 mm`), brain-normalized WMH burden (`normalized_wmh_pct`), hemispheric laterality / asymmetry index, sagittal-flip TTA, Human-in-the-Loop QC lesion filtering (`POST /api/v1/jobs/{job_id}/filter`), BIDS cohort `.zip` batch processing with CSV export, and official multi-scanner evaluation (`src/evaluate.py`).
-- **Current limitations**: Single-modality (`FLAIR`) inference using NIfTI (`.nii`/`.nii.gz`) inputs; in the WMH Challenge training pipeline, label `2` ("other pathology") is currently mapped to background rather than masked out of the loss, and intensity normalization does not clip scalp fat outliers prior to z-scoring.
-- **Roadmap**: Automatic DICOM-to-NIfTI `.zip` ingestion for hospital PACS CDs, training pipeline upgrade (percentile clipping + label-2 loss masking + Tversky loss), and ONNX / TensorRT export.
-
-## 15. Medical disclaimer
-
-> ⚠️ **This software is a research and educational prototype. It is NOT a certified medical device** (it has no
-> CE marking / FDA clearance) and **must not be used for diagnosis, treatment or any clinical decision-making.**
-> The "burden level" uses arbitrary, non-validated thresholds and does not replace the Fazekas scale or a
-> radiological report. All outputs must be reviewed by qualified healthcare professionals. Never upload identifiable
-> patient data to third-party services without proper consent and data-protection safeguards (GDPR/HIPAA).
+* **Compressed DICOM transfer syntaxes**: The built-in pure-Python DICOM parser handles uncompressed Part 10 Little/Big-Endian files natively; JPEG Lossless / RLE hospital exports require installing `pydicom` with pixel decoders (`pylibjpeg` / `gdcm`) or exporting uncompressed DICOM / `.nii.gz`.
+* **Single-modality inference**: Current inference operates on T2-FLAIR only without T1 multi-channel fusion.
+* **Next steps**: Retrain `best_model.pth` with the Strada B config (`clip_percentiles` + `ignore_label_value: 2` + `lambda_focal: 2.0`), add optional multi-modal T1+FLAIR ensembling, and export ONNX / TensorRT weights.
 
 ---
 
-### References
-- Kruit MC et al. *Migraine as a risk factor for subclinical brain lesions.* JAMA, 2004 (CAMERA study).
-- Bashir A et al. *Migraine and structural changes in the brain: a systematic review and meta-analysis.* Neurology, 2013.
-- Kuijf HJ et al. *Standardized assessment of automatic segmentation of white matter hyperintensities: results of the WMH Segmentation Challenge.* IEEE TMI, 2019.
-- Cardoso MJ et al. *MONAI: An open-source framework for deep learning in healthcare.* arXiv:2211.02701, 2022.
-- Lin TY et al. *Focal Loss for Dense Object Detection.* ICCV, 2017.
+## Medical Disclaimer
 
-### License
-MIT
+> ⚠️ **Research & educational prototype only — NOT a certified medical device.**  
+> This software carries no CE marking or FDA clearance and **must not be used for clinical diagnosis, prognosis, or treatment decisions**. Burden thresholds are indicative and do not replace the Fazekas scale or radiological reporting. Always obtain qualified medical review and comply with GDPR/HIPAA regulations before handling patient imaging data.
+
+### References & License
+* Kruit MC et al., *JAMA* 2004 (CAMERA study) · Bashir A et al., *Neurology* 2013 · Kuijf HJ et al., *IEEE TMI* 2019 (WMH Challenge) · Cardoso MJ et al., *MONAI* 2022 · Lin TY et al., *Focal Loss*, ICCV 2017.
+* Built with **Google Antigravity** · Licensed under **MIT**.
