@@ -3,18 +3,14 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch + MONAI](https://img.shields.io/badge/PyTorch-%26%20MONAI-EE4C2C?logo=pytorch&logoColor=white)](https://monai.io/)
 [![FastAPI + NiiVue WebGL2](https://img.shields.io/badge/FastAPI-WebGL2%20MPR-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Google Antigravity](https://img.shields.io/badge/Built%20with-Google%20Antigravity%20AI-06b6d4)](#about-this-project)
+[![Google Antigravity](https://img.shields.io/badge/Built%20with-Google%20Antigravity%20AI-06b6d4)](#-neurowmh--automated-3d-migraine-wmh-segmentation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc)](#license)
 
 **End-to-end 3D deep learning workstation for White Matter Hyperintensity (WMH) segmentation on T2-FLAIR brain MRI — featuring direct hospital DICOM ingestion, WebGL2 multiplanar visualization, Human-in-the-Loop QC, and automated PDF reporting.**
 
 > **About This Project:** This is a **personal portfolio & medical AI research project** created end-to-end with **AI coding agents ([Google Antigravity](https://antigravity.google/))** — covering 3D medical segmentation architecture, DICOM LPS+ ↔ NIfTI RAS+ coordinate geometry, FastAPI asynchronous workers, WebGL2 PACS visualization, and multi-scanner clinical validation.
 
-> **Clinician / End-User Guide:** Looking for a visual, non-technical walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
-
-<p align="center">
-  <img src="docs/assets/wmh_3d_slices_demo.gif" alt="NeuroWMH 3D T2-FLAIR Segmentation Slice Sweep" width="92%" />
-</p>
+> **Clinician / End-User Guide:** Looking for a non-technical step-by-step walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
 ---
 
@@ -78,10 +74,6 @@ curl http://localhost:8000/api/v1/health
 ---
 
 ## Benchmark & Multi-Scanner Validation
-
-<p align="center">
-  <img src="docs/assets/multiplanar_biomarkers.png" alt="NeuroWMH Multiplanar Segmentation and MICCAI 2017 Multi-Scanner Benchmark" width="96%" />
-</p>
 
 Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD)) test set following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), using the single-channel T2-FLAIR `best_model.pth` checkpoint (`40 train / 20 val`, NVIDIA L4, `120` epochs, **Best Validation Dice: `0.7286`** at epoch 109) with `--tta --threshold 0.42`:
 
@@ -154,7 +146,6 @@ migraine-wmh-segmentation/
 │   ├── evaluate.py             # Official MICCAI WMH Challenge evaluation suite
 │   ├── generate_dummy_data.py  # Synthetic FLAIR + lesion phantom generator
 │   └── utils.py                # Config, logging, seeding, device helpers
-├── docs/assets/                # Animated GIF, multiplanar benchmark & annotated UI figures
 ├── app/                        # Legacy Streamlit dashboard (powered by WMHInferenceEngine)
 ├── configs/config.yaml         # Hyperparameters & debug/full profiles
 ├── notebooks/colab_training.ipynb

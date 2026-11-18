@@ -6,21 +6,15 @@
 
 ---
 
-## Visual Overview: What You See After Uploading a Scan
+## Overview: What Happens Automatically
 
-![NeuroWMH Studio 3D Slice Sweep](docs/assets/wmh_3d_slices_demo.gif)
-
-NeuroWMH automatically aligns your MRI into canonical anatomical coordinates, highlights **Periventricular lesions (`PWMH` ≤ 10 mm from ventricles, cyan)** separately from **Deep / Subcortical lesions (`DWMH` > 10 mm, orange)**, and computes exact physical volumes across the brain.
+NeuroWMH automatically aligns your MRI into canonical anatomical coordinates, highlights White Matter Hyperintensities in 3D, separates **Periventricular lesions (`PWMH` ≤ 10 mm from ventricles)** from **Deep / Subcortical lesions (`DWMH` > 10 mm)**, and computes exact physical volumes across the brain.
 
 ---
 
-## Workstation Tour (`[1]` – `[6]`)
+## Step-by-Step Workflow
 
-![NeuroWMH Studio Annotated UI](docs/assets/workstation_ui_guide.png)
-
-Follow the numbered areas shown above:
-
-### `[1]` Upload an MRI Exam (`Input & Parameters`)
+### 1. Upload an MRI Exam (`Input & Parameters`)
 Drag and drop your files into the upload box (or click **`Load FLAIR NIfTI / DICOM`** in the center panel):
 
 | What you have | How to upload it | Automatic behavior |
@@ -34,7 +28,7 @@ Drag and drop your files into the upload box (or click **`Load FLAIR NIfTI / DIC
 
 ---
 
-### `[2]` Analysis Sensitivity & Viewer Controls (Optional)
+### 2. Analysis Sensitivity & Viewer Controls (Optional)
 Before running analysis (or leave defaults):
 * **`Prob. Threshold`** *(default: `0.50`)*:
   * **Lower (`0.35 – 0.42`)**: captures fainter punctate micro-lesions (recommended for migraine cohorts).
@@ -49,31 +43,29 @@ While viewing results (`Viewer Controls`):
 
 ---
 
-### `[3]` Summary Biomarker Cards (Top KPI Bar)
+### 3. Summary Biomarker Cards (Top KPI Bar)
 * **`Total WMH Load`**: total lesion load in **mm³** and **mL**, plus **`Norm: ...% · Brain: ... mL`** (WMH load normalized to total intracranial parenchyma volume).
 * **`Lesion Count`**: total number of isolated 3D lesions and split between **Periventricular (`PWMH`)** and **Deep White Matter (`DWMH`)** volume.
 * **`Largest Lesion`**: largest lesion volume, mean lesion volume, and **Left (`L`) vs. Right (`R`)** hemispheric load with **Asymmetry Index (`AI`)**.
 * **`Burden Level*`** *(Indicative)*: indicative severity tier (`Low`, `Moderate`, `High`) and native scan voxel spacing (`Grid`).
 
-![Multiplanar 3D Segmentation and Anatomical Breakdown](docs/assets/multiplanar_biomarkers.png)
-
 ---
 
-### `[4]` Navigating the 3D `MPR Viewer`
+### 4. Navigating the 3D `MPR Viewer`
 * **Mouse wheel**: scroll smoothly through brain slices.
 * **Left-click & drag**: move synchronized 3D crosshairs across Axial, Coronal, and Sagittal views (live **RAS** millimeter coordinates appear at the top-right).
 * **Right-click & drag**: adjust brightness and contrast (**Window / Level**), essential for raw hospital DICOM contrast variations.
 
 ---
 
-### `[5]` Clinician Quality Control (`Lesion Inventory & QC`)
+### 5. Clinician Quality Control (`Lesion Inventory & QC`)
 Click **`Lesion Inventory & QC`** at the bottom to expand the table of every detected lesion ranked from largest to smallest:
 * **Jump to any lesion**: click **`Focus`** on a row → all three anatomical planes snap immediately to that lesion's centroid.
 * **Reject a false positive**: uncheck the **`QC`** box on any suspected artifact → summary KPI cards, downloadable 3D mask, and PDF report recompute automatically in real time.
 
 ---
 
-### `[6]` Exporting Reports & Research Data
+### 6. Exporting Reports & Research Data
 Once finished, use the three buttons in the top-right header:
 * **`Report .pdf`**: multiplanar quantitative PDF report (Axial, Coronal, and Sagittal screenshots + anatomical tables), updated with your `QC` selections.
 * **`Mask .nii.gz`**: aligned 3D binary segmentation mask ready for *3D Slicer*, *ITK-SNAP*, or *Horos*.
