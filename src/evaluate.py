@@ -38,7 +38,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.dataset import find_subjects  # noqa: E402
-from src.inference_engine import WMHInferenceEngine, extract_brain_mask, voxel_volume_from_affine  # noqa: E402
+from src.inference_engine import (  # noqa: E402
+    WMHInferenceEngine,
+    extract_brain_mask,
+    filter_wmh_clusters,
+    voxel_volume_from_affine,
+)
 from src.utils import resolve_path  # noqa: E402
 
 
@@ -227,10 +232,6 @@ def main() -> None:
         gt_raw = np.asarray(nib.load(str(lbl_path)).dataobj)
         zooms = nii.header.get_zooms()[:3]
         voxel_vol = voxel_volume_from_affine(nii.affine)
-        if raw_min_vox == 3 and voxel_vol >= 2.5:
-            min_vox = max(1, int(np.ceil(4.5 / voxel_vol)))
-        else:
-            min_vox = raw_min_vox
 
         brain_mask, _ = extract_brain_mask(
             nii=nii,
@@ -238,15 +239,15 @@ def main() -> None:
             use_hdbet=bool(args.skull_strip),
             device=str(engine.device),
         )
-        prob = engine.predict_probability(img_path, tta=bool(args.tta))
-        prob = prob * brain_mask.astype(np.float32)
-        binary = np.ascontiguousarray(prob >= float(args.threshold)).astype(np.uint8)
-        binary[~brain_mask] = 0
-
-        if min_vox > 1:
-            pred_bin = cc3d.dust(binary, threshold=min_vox, connectivity=connectivity, in_place=False) > 0
-        else:
-            pred_bin = binary > 0
+        prob = engine.predict_probability(img_path, tta=bool(args.tta), brain_mask=brain_mask)
+        pred_bin = filter_wmh_clusters(
+            prob=prob,
+            brain_mask=brain_mask,
+            prob_threshold=float(args.threshold),
+            min_lesion_voxels=raw_min_vox,
+            voxel_vol=voxel_vol,
+            connectivity=connectivity,
+        ) > 0
 
         metrics = compute_challenge_metrics(gt_raw=gt_raw, pred_bin=pred_bin, zooms=zooms)
         dt = time.perf_counter() - t0

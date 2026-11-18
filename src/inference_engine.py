@@ -71,6 +71,32 @@ def compute_burden_level(
     return "High"
 
 
+def filter_wmh_clusters(
+    prob: np.ndarray,
+    brain_mask: np.ndarray,
+    prob_threshold: float,
+    min_lesion_voxels: int,
+    voxel_vol: float,
+    connectivity: int = 26,
+) -> np.ndarray:
+    """Threshold probability map and remove tiny dust while keeping confident ~3 mm^3 punctate foci."""
+    masked_prob = prob * brain_mask.astype(np.float32)
+    raw_min_vox = max(1, int(min_lesion_voxels))
+    binary = np.ascontiguousarray(masked_prob >= float(prob_threshold)).astype(np.uint8)
+    binary[~brain_mask] = 0
+
+    if raw_min_vox == 3 and voxel_vol >= 2.5:
+        cleaned = cc3d.dust(binary, threshold=2, connectivity=connectivity, in_place=False) > 0
+        punctate_thresh = max(float(prob_threshold), 0.45)
+        punctate = (masked_prob >= punctate_thresh) & brain_mask
+        return np.ascontiguousarray(cleaned | punctate, dtype=np.uint8)
+
+    if raw_min_vox > 1:
+        cleaned = cc3d.dust(binary, threshold=raw_min_vox, connectivity=connectivity, in_place=False) > 0
+        return np.ascontiguousarray(cleaned, dtype=np.uint8)
+    return binary
+
+
 def validate_flair_volume(nii: nib.Nifti1Image) -> None:
     """Reject non-3D, non-finite, or discrete/binary label masks passed instead of a T2-FLAIR scan."""
     raw = np.squeeze(np.asarray(nii.dataobj))
@@ -563,65 +589,94 @@ class WMHInferenceEngine:
         input_path: str | Path,
         _validate: bool = True,
         tta: bool | None = None,
+        brain_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         """Return the voxel-wise WMH probability map on the ORIGINAL image grid."""
         input_path = Path(input_path)
         if not input_path.exists():
             raise FileNotFoundError(f"Input NIfTI file not found: {input_path}")
+        nii_raw = nib.load(str(input_path))
         if _validate:
-            validate_flair_volume(nib.load(str(input_path)))
+            validate_flair_volume(nii_raw)
 
-        with self._lock:
-            data = self.pre({"image": str(input_path)})
-            x = data["image"].unsqueeze(0).to(self.device)
-            icfg = self.cfg["inference"]
-            use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
-            roi_size = tuple(self.cfg["run"]["patch_size"])
-            sw_batch_size = int(self.cfg["run"]["sw_batch_size"])
-            sw_overlap = float(icfg["sw_overlap"])
-            sw_mode = icfg["sw_mode"]
+        # For checkpoints trained without percentile clipping, adaptively tame extreme
+        # non-skull-stripped scalp-fat outliers so brain WMH z-scores are not compressed.
+        pre_path = input_path
+        tmp_clip_dir: tempfile.TemporaryDirectory[str] | None = None
+        if not self.cfg.get("data", {}).get("clip_percentiles"):
+            raw_arr = np.asarray(nii_raw.get_fdata(dtype=np.float32))
+            if raw_arr.ndim > 3:
+                raw_arr = np.squeeze(raw_arr)[..., 0] if np.squeeze(raw_arr).ndim > 3 else np.squeeze(raw_arr)
+            nz = raw_arr[raw_arr > 0]
+            if nz.size > 1000:
+                bm = brain_mask if brain_mask is not None else compute_morphological_brain_mask(raw_arr, nii_raw.affine)
+                bv = raw_arr[bm]
+                if bv.size > 100:
+                    med = float(np.median(bv))
+                    p99_bm = float(np.percentile(bv, 99))
+                    bright_out = float(np.mean(raw_arr[~bm] > med))
+                    if med > 0 and (p99_bm / med) > 2.2 and bright_out > 0.04:
+                        hi = float(np.percentile(nz, 92.0))
+                        clipped = np.minimum(raw_arr, hi).astype(np.float32)
+                        tmp_clip_dir = tempfile.TemporaryDirectory(prefix="wmh_clip_")
+                        pre_path = Path(tmp_clip_dir.name) / "clipped.nii.gz"
+                        nib.save(nib.Nifti1Image(clipped, nii_raw.affine, nii_raw.header), str(pre_path))
 
-            with torch.amp.autocast(
-                device_type=self.device.type,
-                dtype=torch.float16,
-                enabled=self.use_amp,
-            ):
-                logits = sliding_window_inference(
-                    x,
-                    roi_size=roi_size,
-                    sw_batch_size=sw_batch_size,
-                    predictor=self.model,
-                    overlap=sw_overlap,
-                    mode=sw_mode,
-                )
-                probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
+        try:
+            with self._lock:
+                data = self.pre({"image": str(pre_path)})
+                x = data["image"].unsqueeze(0).to(self.device)
+                icfg = self.cfg["inference"]
+                use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
+                roi_size = tuple(self.cfg["run"]["patch_size"])
+                sw_batch_size = int(self.cfg["run"]["sw_batch_size"])
+                sw_overlap = float(icfg["sw_overlap"])
+                sw_mode = icfg["sw_mode"]
 
-                if use_tta:
-                    x_flip = torch.flip(x, dims=[2])
-                    logits_flip = sliding_window_inference(
-                        x_flip,
+                with torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.float16,
+                    enabled=self.use_amp,
+                ):
+                    logits = sliding_window_inference(
+                        x,
                         roi_size=roi_size,
                         sw_batch_size=sw_batch_size,
                         predictor=self.model,
                         overlap=sw_overlap,
                         mode=sw_mode,
                     )
-                    probs_flip = (
-                        torch.flip(torch.softmax(logits_flip.float(), dim=1), dims=[2])[0]
-                        .cpu()
-                        .as_subclass(torch.Tensor)
-                    )
-                    probs = 0.5 * (probs + probs_flip)
+                    probs = torch.softmax(logits.float(), dim=1)[0].cpu().as_subclass(torch.Tensor)
 
-            data["image"] = data["image"].cpu()
-            data_lin = dict(data)
-            data_lin["pred"] = MetaTensor(probs.clone())
-            inv_linear = np.asarray(self.post(data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+                    if use_tta:
+                        x_flip = torch.flip(x, dims=[2])
+                        logits_flip = sliding_window_inference(
+                            x_flip,
+                            roi_size=roi_size,
+                            sw_batch_size=sw_batch_size,
+                            predictor=self.model,
+                            overlap=sw_overlap,
+                            mode=sw_mode,
+                        )
+                        probs_flip = (
+                            torch.flip(torch.softmax(logits_flip.float(), dim=1), dims=[2])[0]
+                            .cpu()
+                            .as_subclass(torch.Tensor)
+                        )
+                        probs = 0.5 * (probs + probs_flip)
 
-            data_near = dict(data)
-            data_near["pred"] = MetaTensor(probs.clone())
-            inv_nearest = np.asarray(self.post_nearest(data_near)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
-            return np.asarray(0.5 * inv_linear + 0.5 * inv_nearest, dtype=np.float32)
+                data["image"] = data["image"].cpu()
+                data_lin = dict(data)
+                data_lin["pred"] = MetaTensor(probs.clone())
+                inv_linear = np.asarray(self.post(data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+
+                data_near = dict(data)
+                data_near["pred"] = MetaTensor(probs.clone())
+                inv_nearest = np.asarray(self.post_nearest(data_near)["pred"].detach().cpu().numpy()[1], dtype=np.float32)
+                return np.asarray(0.5 * inv_linear + 0.5 * inv_nearest, dtype=np.float32)
+        finally:
+            if tmp_clip_dir is not None:
+                tmp_clip_dir.cleanup()
 
     def predict(
         self,
@@ -661,38 +716,24 @@ class WMHInferenceEngine:
         brain_volume_ml = brain_volume_mm3 / 1000.0
 
         # 2. Sliding-window inference on native volume (matching training intensity normalization)
-        prob = self.predict_probability(in_path, _validate=False, tta=tta)
+        prob = self.predict_probability(in_path, _validate=False, tta=tta, brain_mask=brain_mask)
 
         if prob.shape != nii.shape[:3]:
             raise RuntimeError(
                 f"Inverted prediction shape {prob.shape} != original image shape {nii.shape[:3]}"
             )
 
-        # Enforce intracranial parenchymal mask to eliminate peripheral scalp/neck false positives
-        prob = prob * brain_mask.astype(np.float32)
-
         # 3. Thresholding & Physical-Volume-Aware 3D Connected Components
         icfg = self.cfg["inference"]
         connectivity = int(icfg.get("connectivity", 26))
-        raw_min_vox = max(1, int(min_lesion_voxels))
-        if raw_min_vox == 3 and voxel_vol >= 2.5:
-            min_vox = max(1, int(np.ceil(4.5 / voxel_vol)))
-        else:
-            min_vox = raw_min_vox
-
-        binary = np.ascontiguousarray(prob >= float(prob_threshold)).astype(np.uint8)
-        binary[~brain_mask] = 0
-
-        if min_vox > 1:
-            cleaned = cc3d.dust(
-                binary,
-                threshold=min_vox,
-                connectivity=connectivity,
-                in_place=False,
-            )
-        else:
-            cleaned = binary
-        cleaned = np.ascontiguousarray(cleaned > 0, dtype=np.uint8)
+        cleaned = filter_wmh_clusters(
+            prob=prob,
+            brain_mask=brain_mask,
+            prob_threshold=float(prob_threshold),
+            min_lesion_voxels=int(min_lesion_voxels),
+            voxel_vol=voxel_vol,
+            connectivity=connectivity,
+        )
         ref_img = nii
 
         labels, n_lesions = cc3d.connected_components(
@@ -821,7 +862,7 @@ class WMHInferenceEngine:
             "checkpoint_sha256": self.checkpoint_sha256,
             "model_architecture": str(self.cfg["model"]["name"]),
             "prob_threshold": float(prob_threshold),
-            "min_lesion_voxels": int(min_vox),
+            "min_lesion_voxels": max(1, int(min_lesion_voxels)),
             "voxel_spacing_mm": voxel_spacing_mm,
             "skull_strip": bool(skull_strip),
             "skull_strip_method": strip_method,
