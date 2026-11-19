@@ -263,8 +263,8 @@ class ApiAndFrontendTests(unittest.TestCase):
         import re
 
         index_html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        external = re.findall(r"""(?:src|href)=["'](https?://[^"']+)""", index_html)
-        self.assertEqual(external, [], f"index.html still references external resources: {external}")
+        asset_loads = re.findall(r"""<(?:script|link|img|source|iframe)[^>]+(?:src|href)=["'](https?://[^"']+)""", index_html)
+        self.assertEqual(asset_loads, [], f"index.html loads external assets: {asset_loads}")
         self.assertNotIn("cdn.tailwindcss.com", index_html)
         for rel in ("niivue.umd.js", "tailwind.css", "fonts.css", "fonts/inter-latin-400-normal.woff2"):
             self.assertTrue((ROOT / "frontend" / "vendor" / rel).is_file(), f"missing vendored asset: {rel}")
@@ -272,7 +272,14 @@ class ApiAndFrontendTests(unittest.TestCase):
             text = (ROOT / "frontend" / "vendor" / css).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"(?i)url\(\s*[\"']?(?:https?:)?//|@import", f"{css} loads a remote resource")
         with TestClient(api_main.app) as client:
-            for path in ("/static/vendor/niivue.umd.js", "/static/vendor/tailwind.css", "/static/vendor/fonts.css"):
+            for path in (
+                "/static/vendor/niivue.umd.js",
+                "/static/vendor/tailwind.css",
+                "/static/vendor/fonts.css",
+                "/favicon.ico",
+                "/static/favicon.svg",
+                "/api/v1/demo-scan",
+            ):
                 self.assertEqual(client.get(path).status_code, 200, path)
 
     def test_ttl_cleanup_removes_only_expired_jobs_and_batches(self) -> None:

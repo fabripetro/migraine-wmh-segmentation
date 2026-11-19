@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import nibabel as nib
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -525,6 +526,43 @@ async def serve_index() -> FileResponse:
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Frontend index.html not found.")
     return FileResponse(path=str(index_path), media_type="text/html")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def serve_favicon() -> FileResponse:
+    """Serve the workstation favicon."""
+    fav_ico = FRONTEND_DIR / "favicon.ico"
+    if fav_ico.exists():
+        return FileResponse(path=str(fav_ico), media_type="image/x-icon")
+    fav_svg = FRONTEND_DIR / "favicon.svg"
+    if fav_svg.exists():
+        return FileResponse(path=str(fav_svg), media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Favicon not found.")
+
+
+@app.get("/api/v1/demo-scan")
+async def get_demo_scan() -> FileResponse:
+    """Serve a lightweight synthetic 3D FLAIR volume with simulated lesions for quick evaluation."""
+    demo_file = Path("/tmp/demo_flair.nii.gz")
+    if not demo_file.exists():
+        cand = ROOT / "data" / "synthetic" / "subject_001" / "flair.nii.gz"
+        if cand.exists():
+            shutil.copyfile(cand, demo_file)
+        else:
+            from src.generate_dummy_data import build_affine, save_nifti, synthesize_subject
+            rng = np.random.default_rng(42)
+            shape = (96, 128, 80)
+            spacing = (1.5, 1.2, 1.5)
+            affine = build_affine(shape, spacing)
+            image, _, _ = synthesize_subject(rng, shape, spacing, (5, 12))
+            save_nifti(image, affine, demo_file, np.float32)
+
+    return FileResponse(
+        path=str(demo_file),
+        media_type="application/gzip",
+        filename="demo_flair_subject.nii.gz",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.get("/api/v1/health", response_model=HealthResponse)

@@ -31,6 +31,9 @@
     dropzone: document.getElementById("dropzone"),
     fileInput: document.getElementById("file-input"),
     emptyUploadBtn: document.getElementById("empty-upload-btn"),
+    emptyDemoBtn: document.getElementById("empty-demo-btn"),
+    emptyDemoBtnText: document.getElementById("empty-demo-btn-text"),
+    sidebarDemoBtn: document.getElementById("sidebar-demo-btn"),
     selectedFileLabel: document.getElementById("selected-file-label"),
     probThreshold: document.getElementById("prob-threshold"),
     probThresholdVal: document.getElementById("prob-threshold-val"),
@@ -222,6 +225,72 @@
     }
     dom.selectedFileLabel.classList.remove("hidden");
     dom.analyzeBtn.disabled = false;
+  }
+
+  async function loadDemoScan() {
+    try {
+      showErrorAlert(null);
+      if (dom.emptyDemoBtn) dom.emptyDemoBtn.disabled = true;
+      if (dom.emptyDemoBtnText) dom.emptyDemoBtnText.textContent = "Loading...";
+      if (dom.sidebarDemoBtn) {
+        dom.sidebarDemoBtn.disabled = true;
+        dom.sidebarDemoBtn.textContent = "Loading demo scan...";
+      }
+      const resp = await fetch("/api/v1/demo-scan");
+      if (!resp.ok) {
+        throw new Error(`Failed to load demo volume (${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const demoFile = new File([blob], "demo_flair_subject.nii.gz", { type: "application/gzip" });
+      selectFiles([demoFile]);
+
+      if (state.nv) {
+        dom.viewerTitleLabel.textContent = "MPR Viewer · demo_flair_subject.nii.gz";
+        dom.viewerPlaceholder.classList.add("hidden");
+        dom.glCanvas.classList.remove("hidden");
+        await ensureNiiVueAttached();
+        await state.nv.loadVolumes([
+          {
+            url: `/api/v1/demo-scan?t=${Date.now()}`,
+            name: "demo_flair_subject.nii.gz",
+            colormap: "gray",
+            opacity: 1.0,
+          },
+        ]);
+        state.volumesLoaded = true;
+        state.nv.opts.show3Dcrosshair = state.crosshairOn;
+        state.nv.opts.crosshairWidth = state.crosshairOn ? 0.7 : 0.0;
+        const activeSliceBtn = document.querySelector(".slice-mode-btn.view-btn-active");
+        if (activeSliceBtn) {
+          const sliceMap = {
+            multiplanar: state.nv.sliceTypeMultiplanar,
+            axial: state.nv.sliceTypeAxial,
+            coronal: state.nv.sliceTypeCoronal,
+            sagittal: state.nv.sliceTypeSagittal,
+            render: state.nv.sliceTypeRender,
+          };
+          const targetMode = sliceMap[activeSliceBtn.dataset.slice];
+          if (targetMode !== undefined) {
+            state.nv.setSliceType(targetMode);
+          }
+        }
+        if (typeof state.nv.updateGLVolume === "function") {
+          state.nv.updateGLVolume();
+        }
+        state.nv.drawScene();
+      }
+    } catch (err) {
+      dom.glCanvas.classList.add("hidden");
+      dom.viewerPlaceholder.classList.remove("hidden");
+      showErrorAlert(`Could not load demo scan: ${err?.message || err}`);
+    } finally {
+      if (dom.emptyDemoBtn) dom.emptyDemoBtn.disabled = false;
+      if (dom.emptyDemoBtnText) dom.emptyDemoBtnText.textContent = "Try Sample Volume";
+      if (dom.sidebarDemoBtn) {
+        dom.sidebarDemoBtn.disabled = false;
+        dom.sidebarDemoBtn.textContent = "Try synthetic demo scan";
+      }
+    }
   }
 
   function setStatusUI(status, jobId, errorText = null) {
@@ -965,6 +1034,12 @@
 
     dom.dropzone.addEventListener("click", () => dom.fileInput.click());
     dom.emptyUploadBtn.addEventListener("click", () => dom.fileInput.click());
+    if (dom.emptyDemoBtn) {
+      dom.emptyDemoBtn.addEventListener("click", loadDemoScan);
+    }
+    if (dom.sidebarDemoBtn) {
+      dom.sidebarDemoBtn.addEventListener("click", loadDemoScan);
+    }
     dom.dropzone.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
