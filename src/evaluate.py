@@ -179,6 +179,26 @@ def format_markdown_table(by_scanner: dict[str, dict[str, Any]], overall: dict[s
     return "\n".join(lines)
 
 
+def format_threshold_sweep_table(threshold_sweep: dict[str, dict[str, Any]]) -> str:
+    """Format threshold sensitivity overall metrics as a Markdown table."""
+    lines = [
+        "| Threshold | n | DSC | HD95 (mm) | AVD (%) | Lesion Recall (%) | Lesion F1 |",
+        "|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    def _fmt(val: float | None, decimals: int) -> str:
+        return f"{val:.{decimals}f}" if val is not None else "—"
+
+    for thr_label, entry in threshold_sweep.items():
+        agg = entry["overall"]
+        lines.append(
+            f"| {thr_label} | {agg['n_subjects']} | {_fmt(agg['dsc'], 4)} | "
+            f"{_fmt(agg['hd95_mm'], 2)} | {_fmt(agg['avd_pct'], 1)} | "
+            f"{_fmt(agg['lesion_recall_pct'], 1)} | {_fmt(agg['lesion_f1'], 4)} |"
+        )
+    return "\n".join(lines)
+
+
 def parse_args() -> argparse.Namespace:
     default_ckpt = (
         "checkpoints/best_model_segresnet.pth"
@@ -190,6 +210,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", type=str, nargs="+", default=[default_ckpt])
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--threshold", type=float, default=0.45)
+    p.add_argument(
+        "--sweep_thresholds",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Optional list of extra probability thresholds evaluated on the same probability maps (no extra GPU pass).",
+    )
     p.add_argument("--min_voxels", type=int, default=3)
     p.add_argument("--skull_strip", action="store_true")
     p.add_argument("--tta", action="store_true", help="Enable sagittal flip Test-Time Augmentation")
@@ -227,6 +254,12 @@ def main() -> None:
 
     connectivity = int(engine.cfg["inference"].get("connectivity", 26))
     raw_min_vox = max(1, int(args.min_voxels))
+
+    sweep_vals: list[float] = []
+    sweep_records: dict[float, list[dict[str, Any]]] = {}
+    if args.sweep_thresholds:
+        sweep_vals = sorted({round(float(t), 4) for t in args.sweep_thresholds if 0.0 < float(t) < 1.0})
+        sweep_records = {t: [] for t in sweep_vals}
 
     records: list[dict[str, Any]] = []
     t_start = time.perf_counter()
@@ -272,6 +305,23 @@ def main() -> None:
             **metrics,
         }
         records.append(record)
+        for thr in sweep_vals:
+            if abs(thr - float(args.threshold)) < 1e-6:
+                sw_metrics = metrics
+            else:
+                sw_pred = (
+                    filter_wmh_clusters(
+                        prob=prob,
+                        brain_mask=brain_mask,
+                        prob_threshold=thr,
+                        min_lesion_voxels=raw_min_vox,
+                        voxel_vol=voxel_vol,
+                        connectivity=connectivity,
+                    )
+                    > 0
+                )
+                sw_metrics = compute_challenge_metrics(gt_raw=gt_raw, pred_bin=sw_pred, zooms=zooms)
+            sweep_records[thr].append({"scanner": scanner, "subject_id": subj_id, **sw_metrics})
         print(
             f"[{idx:3d}/{len(selected_pairs)}] {scanner}/{subj_id} | "
             f"DSC={record['dsc']:.4f} | HD95={record['hd95_mm']:.2f}mm | "
@@ -285,6 +335,21 @@ def main() -> None:
     overall = aggregate_records(records)
 
     print("\n" + format_markdown_table(by_scanner, overall) + "\n")
+
+    threshold_sweep: dict[str, dict[str, Any]] = {}
+    if sweep_vals:
+        for thr in sweep_vals:
+            recs = sweep_records[thr]
+            sw_by_scanner = {
+                sc: aggregate_records([r for r in recs if r["scanner"] == sc])
+                for sc in sorted({r["scanner"] for r in recs})
+            }
+            threshold_sweep[f"{thr:.2f}"] = {
+                "overall": aggregate_records(recs),
+                "by_scanner": sw_by_scanner,
+            }
+        print("Threshold Sensitivity Analysis (same probability maps):\n")
+        print(format_threshold_sweep_table(threshold_sweep) + "\n")
 
     out_csv = resolve_path(args.output_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -311,7 +376,7 @@ def main() -> None:
 
     out_json = resolve_path(args.output_json)
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "data_dir": str(data_dir),
         "checkpoint": {
             "path": ", ".join(m["path"].name for m in engine.members),
@@ -337,6 +402,8 @@ def main() -> None:
             for rec in records
         ],
     }
+    if sweep_vals:
+        payload["threshold_sweep"] = threshold_sweep
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Saved JSON: {out_json}\nSaved CSV : {out_csv}")
 

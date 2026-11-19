@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import io
+import json
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 import nibabel as nib
 import numpy as np
@@ -12,6 +19,7 @@ import torch
 from monai.data import MetaTensor
 from monai.transforms import Compose, InvertibleTransform, NormalizeIntensityd, Orientationd, Spacingd
 
+import src.evaluate as src_evaluate
 from src.evaluate import compute_challenge_metrics
 from src.inference import WMHSegmenter, format_report
 from src.inference_engine import (
@@ -181,6 +189,74 @@ class InferenceAndEvalTests(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(inverted)))
             self.assertGreaterEqual(float(inverted.min()), -1e-4)
             self.assertLessEqual(float(inverted.max()), 1.0 + 1e-4)
+
+    def test_evaluate_cli_with_threshold_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = make_tiny_checkpoint(root / "tiny.pth", seed=5)
+            data_dir = root / "test_data"
+            for site, subj, oblique in (("SiteA", "1", False), ("SiteB", "2", True)):
+                flair_p = make_synthetic_flair_nifti(
+                    data_dir / site / subj / "pre" / "FLAIR.nii.gz",
+                    shape=(28, 28, 20),
+                    oblique=oblique,
+                    lps=True,
+                )
+                nii = nib.load(str(flair_p))
+                lbl = np.zeros(nii.shape[:3], dtype=np.uint8)
+                lbl[11:15, 11:15, 8:11] = 1
+                lbl[2:5, 2:5, 2:5] = 2  # other pathology excluded by challenge protocol
+                nib.save(nib.Nifti1Image(lbl, nii.affine), str(data_dir / site / subj / "wmh.nii.gz"))
+
+            out_json = root / "out" / "metrics.json"
+            out_csv = root / "out" / "subjects.csv"
+            argv = [
+                "evaluate.py",
+                "--data_dir",
+                str(data_dir),
+                "--checkpoint",
+                str(ckpt),
+                "--device",
+                "cpu",
+                "--threshold",
+                "0.45",
+                "--sweep_thresholds",
+                "0.35",
+                "0.45",
+                "0.55",
+                "--output_json",
+                str(out_json),
+                "--output_csv",
+                str(out_csv),
+            ]
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(buf):
+                src_evaluate.main()
+
+            self.assertTrue(out_json.exists() and out_csv.exists())
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["overall"]["n_subjects"], 2)
+            self.assertEqual(sorted(payload["by_scanner"].keys()), ["SiteA", "SiteB"])
+            self.assertEqual(list(payload["threshold_sweep"].keys()), ["0.35", "0.45", "0.55"])
+            self.assertEqual(payload["threshold_sweep"]["0.45"]["overall"], payload["overall"])
+            self.assertEqual(len(out_csv.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_colab_bundles_match_workspace(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        for rel_nb in ("notebooks/colab_training.ipynb", "notebooks/colab_evaluation.ipynb"):
+            nb_path = repo_root / rel_nb
+            self.assertTrue(nb_path.exists(), f"Missing notebook: {rel_nb}")
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            b64 = "".join(nb["cells"][6]["source"]).split('CODE_BUNDLE_B64 = """')[1].split('"""')[0]
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(b64))) as zf:
+                names = zf.namelist()
+                self.assertEqual(len(names), 11, f"{rel_nb}: expected 11 bundled files, got {len(names)}")
+                for name in names:
+                    self.assertEqual(
+                        (repo_root / name).read_bytes(),
+                        zf.read(name),
+                        f"{rel_nb} bundle out of sync: {name}",
+                    )
 
 
 if __name__ == "__main__":

@@ -75,40 +75,58 @@ curl http://localhost:8000/api/v1/health
 
 ## Benchmark & Multi-Scanner Validation
 
-Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD)) test set following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), using the single-channel T2-FLAIR **`SegResNet` (`18.8M` params, `best_model_segresnet.pth`)** checkpoint (`40 train / 20 val`, NVIDIA L4 `bfloat16`, `150` epochs, **Best Validation Dice: `0.7518`** at epoch 140) with `--tta --threshold 0.45`:
+Evaluated on the official **MICCAI 2017 WMH Segmentation Challenge** ([doi:10.34894/AECRSD](https://doi.org/10.34894/AECRSD)) **full 110-subject test set** across all 5 scanners following Kuijf et al. (*IEEE TMI*, 2019), excluding label `2` (*other pathology*), using the single-channel T2-FLAIR **`SegResNet` (`18.8M` params, `best_model_segresnet.pth`)** with `--tta --threshold 0.45`:
 
 | Scanner / Hospital Site | Domain Status | n | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `Amsterdam/GE1T5` (1.5T) | **Unseen scanner** | 1 | 0.7499 | 2.77 | 36.7 | 71.4 | 0.7880 |
-| `Amsterdam/GE3T` (3T) | Seen site | 1 | 0.8217 | 1.55 | 30.5 | 71.2 | 0.7332 |
-| `Amsterdam/Philips_VU .PETMR_01.` | **Unseen scanner** | 1 | 0.8785 | 1.98 | 7.7 | 45.4 | 0.6152 |
-| `Singapore` (Siemens TrioTim 3T) | Seen site | 1 | 0.7068 | 4.38 | 48.0 | 59.4 | 0.7041 |
-| `Utrecht` (Philips Achieva 3T) | Seen site | 1 | 0.6783 | 9.41 | 19.8 | 62.9 | 0.7526 |
-| **Overall Mean (Stratified Sample)** | **All 5 Scanners** | **5** | **0.7670** | **4.02** | **28.5** | **62.0** | **0.7186** |
+| `Amsterdam/GE1T5` (1.5T) | **Unseen scanner** | 10 | 0.7127 | 6.00 | 45.6 | 76.5 | 0.8010 |
+| `Amsterdam/GE3T` (3T) | Seen site | 30 | 0.7284 | 4.55 | 40.1 | 71.9 | 0.7521 |
+| `Amsterdam/Philips_VU .PETMR_01.` | **Unseen scanner** | 10 | 0.7485 | 5.71 | 21.8 | 52.7 | 0.6580 |
+| `Singapore` (Siemens TrioTim 3T) | Seen site | 30 | 0.7824 | 4.27 | 23.3 | 62.7 | 0.6985 |
+| `Utrecht` (Philips Achieva 3T) | Seen site | 30 | 0.7352 | 9.08 | 26.7 | 55.0 | 0.6190 |
+| **Overall Mean (Full Official Test Set)** | **All 5 Scanners** | **110** | **0.7454** | **5.95** | **30.7** | **63.4** | **0.6970** |
 
-### Model Ablation & Ensemble Comparison (Same 5-Scanner Stratified Test, `--tta`)
+![MICCAI WMH Test Benchmark (110 scans)](docs/scanner_benchmark.png)
 
-| Configuration | Threshold | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
-|---|---:|---:|---:|---:|---:|---:|
-| UNet 4.8M (`best_model.pth`) | 0.42 | 0.7412 | 6.46 | 30.5 | 43.0 | 0.5437 |
-| UNet 12.9M (`best_model_strada_b.pth`) | 0.42 | 0.7163 | 7.22 | 38.9 | 45.2 | 0.5572 |
-| 3-Model Ensemble (UNet 4.8M + UNet 12.9M + SegResNet, 1:1:1) | 0.42 | 0.7532 | 4.97 | 31.6 | 46.9 | 0.5984 |
-| 2-Model Ensemble (UNet 4.8M + SegResNet, 1:1) | 0.40 | 0.7598 | 4.85 | 31.5 | 52.7 | 0.6544 |
-| SegResNet 18.8M (`best_model_segresnet.pth`) | 0.42 | 0.7624 | **3.81** | 30.8 | **63.1** | **0.7267** |
-| **SegResNet 18.8M (`best_model_segresnet.pth`, Default)** | **0.45** | **0.7670** | 4.02 | **28.5** | 62.0 | 0.7186 |
+### Model Ablation & Ensemble Comparison (Full 110-Subject Test Set, Threshold `0.45`)
 
-> **Why `SegResNet 18.8M` is the default over the 1:1:1 ensemble:** Equal-weight averaging with the two UNets (`0.7163–0.7412` DSC, `43–45%` Lesion Recall) diluted `SegResNet`'s punctate-lesion probabilities, dropping Lesion F1 from `0.7267` to `0.5984`. Running `SegResNet` standalone at `0.45` achieves the highest DSC (`0.7670`), lowest AVD (`28.5%`), sub-4.1 mm HD95 (`4.02 mm`), and **3× faster inference**.
+| Configuration | TTA | n | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ | Runtime (s) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| UNet 4.8M (`best_model.pth`) | True | 110 | 0.7138 | 8.99 | 38.1 | 48.5 | 0.5610 | 439.6 |
+| UNet 12.9M (`best_model_strada_b.pth`) | True | 110 | 0.7139 | 9.54 | 42.0 | 54.5 | 0.5851 | 563.6 |
+| 3-Model Ensemble (SegResNet + UNet 4.8M + UNet 12.9M) | True | 110 | 0.7410 | 7.22 | 33.8 | 53.5 | 0.6236 | 1422.9 |
+| 2-Model Ensemble (SegResNet + UNet 4.8M) | True | 110 | **0.7465** | 6.76 | 32.0 | 54.3 | 0.6422 | 1074.0 |
+| SegResNet 18.8M (No TTA) | False | 110 | 0.7439 | 6.50 | 31.0 | **63.8** | 0.6943 | 629.6 |
+| **SegResNet 18.8M (`best_model_segresnet.pth`, Default)** | **True** | **110** | 0.7454 | **5.95** | **30.7** | 63.4 | **0.6970** | 1306.6 |
+
+### Threshold Sensitivity Analysis (`SegResNet 18.8M + TTA`, 110 Scans)
+
+| Threshold | n | DSC ↑ | HD95 (mm) ↓ | AVD (%) ↓ | Lesion Recall (%) ↑ | Lesion F1 ↑ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.35 | 110 | 0.7265 | 6.04 | 44.5 | **66.0** | 0.6963 |
+| 0.40 | 110 | 0.7371 | 5.90 | 36.8 | 64.6 | **0.6990** |
+| 0.42 | 110 | 0.7409 | **5.88** | 34.1 | 64.1 | 0.6986 |
+| **0.45 (Default)** | **110** | 0.7454 | 5.95 | 30.7 | 63.4 | 0.6970 |
+| 0.48 | 110 | 0.7497 | 5.98 | 27.7 | 62.8 | 0.6940 |
+| 0.50 | 110 | **0.7522** | 5.96 | **25.8** | 62.6 | 0.6926 |
+
+> **Why `SegResNet 18.8M + TTA` at `0.45` is the default:**
+> 1. **Best punctate lesion detection:** `0.6970` Lesion F1 and `63.4%` Lesion Recall — outperforming standalone UNets (`+11.2` to `+13.6` F1) and ensembles (`+5.5` to `+7.3` F1), where equal-weight averaging with UNet dilutes small punctate WMH clusters below threshold.
+> 2. **Lowest boundary & volume error:** `5.95 mm` HD95 and `30.7%` AVD across all 5 vendors (including unseen `1.5T` and `PET-MR` scanners).
+> 3. **Proven TTA benefit:** Sagittal-flip TTA reduces HD95 by `0.55 mm` (`6.50 → 5.95 mm`) and improves DSC, AVD, and Lesion F1 with zero retraining.
 
 <details>
-<summary><strong>Reproduce Evaluation Benchmarks (Stratified or Full 110-Scan Test Set)</strong></summary>
+<summary><strong>Reproduce Evaluation Benchmarks (Fast Stratified or Full 110-Scan Test Set)</strong></summary>
 
 ```bash
 # Fast stratified benchmark (1 subject per scanner across all 5 vendors):
 python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model_segresnet.pth --max_per_scanner 1 --tta --threshold 0.45
 
 # Full 110-subject official multi-scanner evaluation (GPU recommended):
-python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model_segresnet.pth --tta --threshold 0.45
+python src/evaluate.py --data_dir data/real/doi-10.34894-aecrsd/test --checkpoint checkpoints/best_model_segresnet.pth --tta --threshold 0.45 --sweep_thresholds 0.35 0.40 0.42 0.45 0.48 0.50
 ```
+
+Or run the self-contained interactive Colab notebook: [`notebooks/colab_evaluation.ipynb`](notebooks/colab_evaluation.ipynb).
 
 </details>
 
@@ -159,8 +177,12 @@ migraine-wmh-segmentation/
 │   └── utils.py                # Config, logging, seeding, device helpers
 ├── app/                        # Legacy Streamlit dashboard (powered by WMHInferenceEngine)
 ├── configs/config.yaml         # Hyperparameters & debug/full profiles
-├── notebooks/colab_training.ipynb
-├── checkpoints/                # Place best_model.pth here
+├── docs/scanner_benchmark.png  # Official 110-subject multi-scanner benchmark chart
+├── notebooks/
+│   ├── colab_training.ipynb    # Self-contained GPU training notebook
+│   └── colab_evaluation.ipynb  # Self-contained 110-subject evaluation & ablation notebook
+├── tests/                      # Self-contained unit & FastAPI integration CI suite
+├── checkpoints/                # Place best_model_segresnet.pth here
 ├── USER_GUIDE.md               # Non-technical English User Guide for clinicians
 ├── Dockerfile & docker-compose.yml
 └── requirements.txt
@@ -195,12 +217,13 @@ migraine-wmh-segmentation/
 ```python
 from src.inference_engine import WMHInferenceEngine
 
-engine = WMHInferenceEngine(checkpoint_path="checkpoints/best_model.pth", device="auto")
+engine = WMHInferenceEngine(checkpoint_path="checkpoints/best_model_segresnet.pth", device="auto")
 result = engine.predict(
     input_path="data/synthetic/subject_001/flair.nii.gz",
     output_mask_path="outputs/mask.nii.gz",
-    prob_threshold=0.5,
+    prob_threshold=0.45,
     min_lesion_voxels=3,
+    tta=True,
 )
 print(result["summary"])
 print(result["lesions"])
