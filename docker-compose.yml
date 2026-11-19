@@ -8,6 +8,7 @@ services:
       - WMH_CHECKPOINT_PATH=${WMH_CHECKPOINT_PATH:-}
       - WMH_DEVICE=auto
       - WMH_JOBS_DIR=/tmp/wmh_jobs
+      - WMH_JOB_TTL_HOURS=${WMH_JOB_TTL_HOURS:-24}
       - MPLCONFIGDIR=/tmp/matplotlib
       - HD_BET_PARAMS_DIR=/root/.hd-bet
     volumes:

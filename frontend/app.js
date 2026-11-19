@@ -615,6 +615,55 @@
     dom.dlPdfBtn.disabled = !enabled;
   }
 
+  const JOB_ID_RE = /^[0-9a-f]{32}$/;
+
+  function syncJobUrl(jobId) {
+    // Deep-link: keep ?job=<id> in the address bar so a result can be bookmarked / shared.
+    try {
+      const url = new URL(window.location.href);
+      if (jobId && JOB_ID_RE.test(jobId)) {
+        url.searchParams.set("job", jobId);
+      } else {
+        url.searchParams.delete("job");
+      }
+      window.history.replaceState(null, "", url);
+    } catch (_) {
+      /* non-fatal: history API unavailable */
+    }
+  }
+
+  async function openJobFromUrl() {
+    const jobId = new URLSearchParams(window.location.search).get("job");
+    if (!jobId) return;
+    if (!JOB_ID_RE.test(jobId)) {
+      syncJobUrl(null);
+      showErrorAlert("Invalid job link.");
+      return;
+    }
+    try {
+      const resp = await fetch(`/api/v1/jobs/${jobId}`);
+      if (resp.status === 404) {
+        syncJobUrl(null);
+        throw new Error("This job no longer exists (results are deleted automatically after the retention period).");
+      }
+      if (!resp.ok) throw new Error(`Failed loading job (HTTP ${resp.status})`);
+      const data = await resp.json();
+      if (data.status === "completed") {
+        await inspectCompletedJob(jobId);
+      } else if (data.status === "failed") {
+        state.jobId = jobId;
+        setStatusUI("failed", jobId, data.error || "Job failed.");
+      } else {
+        state.jobId = jobId;
+        setStatusUI(data.status, jobId);
+        startTimers();
+        await pollJob(jobId, state.pollGeneration);
+      }
+    } catch (err) {
+      showErrorAlert(err.message || "Unable to open the linked job.");
+    }
+  }
+
   async function inspectCompletedJob(jobId, displayName = null) {
     try {
       const resp = await fetch(`/api/v1/jobs/${jobId}`);
@@ -624,6 +673,7 @@
         throw new Error(data.error || `Subject job is ${data.status}`);
       }
       state.jobId = jobId;
+      syncJobUrl(jobId);
       state.currentScanName = displayName || `${jobId.slice(0, 8)}.nii.gz`;
       state.result = data.result;
       setStatusUI("completed", jobId, null);
@@ -790,6 +840,7 @@
     const gen = state.pollGeneration;
 
     if (state.isBatchMode) {
+      syncJobUrl(null);
       dom.jobStatusBox.classList.add("hidden");
       dom.analyzeBtnText.textContent = "Processing Cohort...";
       state.selectedFiles.forEach((f) => formData.append("files", f));
@@ -836,6 +887,7 @@
       }
       const queued = await resp.json();
       state.jobId = queued.job_id;
+      syncJobUrl(queued.job_id);
       setStatusUI(queued.status, queued.job_id);
       await pollJob(queued.job_id, gen);
     } catch (err) {
@@ -983,5 +1035,6 @@
     initNiiVueInstance();
     wireEvents();
     refreshHealth();
+    openJobFromUrl();
   });
 })();

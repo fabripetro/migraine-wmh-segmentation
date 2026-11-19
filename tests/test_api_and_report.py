@@ -256,6 +256,74 @@ class ApiAndFrontendTests(unittest.TestCase):
             self.assertIn(token, app_js)
         self.assertIn("nameSpan.textContent = String(item.subject_id", app_js)
         self.assertNotIn("btn.innerHTML", app_js)
+        for token in ("openJobFromUrl", "syncJobUrl", "searchParams.set(\"job\""):
+            self.assertIn(token, app_js)
+
+    def test_frontend_is_fully_offline(self) -> None:
+        import re
+
+        index_html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        external = re.findall(r"""(?:src|href)=["'](https?://[^"']+)""", index_html)
+        self.assertEqual(external, [], f"index.html still references external resources: {external}")
+        self.assertNotIn("cdn.tailwindcss.com", index_html)
+        for rel in ("niivue.umd.js", "tailwind.css", "fonts.css", "fonts/inter-latin-400-normal.woff2"):
+            self.assertTrue((ROOT / "frontend" / "vendor" / rel).is_file(), f"missing vendored asset: {rel}")
+        for css in ("fonts.css", "tailwind.css"):
+            text = (ROOT / "frontend" / "vendor" / css).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"(?i)url\(\s*[\"']?(?:https?:)?//|@import", f"{css} loads a remote resource")
+        with TestClient(api_main.app) as client:
+            for path in ("/static/vendor/niivue.umd.js", "/static/vendor/tailwind.css", "/static/vendor/fonts.css"):
+                self.assertEqual(client.get(path).status_code, 200, path)
+
+    def test_ttl_cleanup_removes_only_expired_jobs_and_batches(self) -> None:
+        import time
+        import uuid
+
+        now = time.time()
+        ttl = 3600.0
+
+        def _make_job(age_sec: float) -> str:
+            jid = uuid.uuid4().hex
+            jdir = api_main.JOBS_ROOT / jid
+            jdir.mkdir(parents=True)
+            (jdir / "job.json").write_text("{}", encoding="utf-8")
+            (jdir / "input.nii.gz").write_bytes(b"x")
+            for p in (jdir / "job.json", jdir / "input.nii.gz", jdir):
+                os.utime(p, (now - age_sec, now - age_sec))
+            return jid
+
+        old_job = _make_job(5 * ttl)
+        fresh_job = _make_job(60)
+        active_job = _make_job(1.5 * ttl)
+        api_main._JOBS[active_job] = {"job_id": active_job, "status": "processing"}
+        api_main._JOBS[old_job] = {"job_id": old_job, "status": "completed"}
+
+        old_batch = uuid.uuid4().hex
+        fresh_batch = uuid.uuid4().hex
+        for bid, age in ((old_batch, 5 * ttl), (fresh_batch, 60)):
+            bfile = api_main.BATCHES_ROOT / f"{bid}.json"
+            bfile.write_text("{}", encoding="utf-8")
+            os.utime(bfile, (now - age, now - age))
+        api_main._BATCHES[old_batch] = {"batch_id": old_batch, "items": []}
+
+        stats = api_main.cleanup_expired_jobs(ttl, now=now)
+
+        self.assertGreaterEqual(stats["jobs"], 1)
+        self.assertGreaterEqual(stats["batches"], 1)
+        self.assertFalse((api_main.JOBS_ROOT / old_job).exists())
+        self.assertNotIn(old_job, api_main._JOBS)
+        self.assertTrue((api_main.JOBS_ROOT / fresh_job).exists())
+        self.assertTrue((api_main.JOBS_ROOT / active_job).exists(), "running job must survive until 2x TTL")
+        self.assertFalse((api_main.BATCHES_ROOT / f"{old_batch}.json").exists())
+        self.assertNotIn(old_batch, api_main._BATCHES)
+        self.assertTrue((api_main.BATCHES_ROOT / f"{fresh_batch}.json").exists())
+        self.assertTrue(api_main.BATCHES_ROOT.exists(), "the batches/ directory itself must never be removed")
+        self.assertEqual(api_main.cleanup_expired_jobs(0.0, now=now), {"jobs": 0, "batches": 0})
+
+        with TestClient(api_main.app) as client:
+            self.assertEqual(client.get(f"/api/v1/jobs/{old_job}").status_code, 404)
+
+        api_main._JOBS.pop(active_job, None)
 
 
 if __name__ == "__main__":

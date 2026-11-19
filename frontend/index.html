@@ -4,38 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NeuroWMH · Neuroradiology WebGL Workstation</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-    rel="stylesheet"
-  />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['Inter', 'system-ui', 'sans-serif'],
-            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
-          },
-          colors: {
-            oled: '#09090b',
-            panel: '#111114',
-            surface: '#18181b',
-            hairline: '#27272a',
-            medical: '#06b6d4',
-          }
-        }
-      }
-    };
-  </script>
+  <!-- 100% offline: fonts, compiled Tailwind CSS and NiiVue are vendored under /static/vendor (no CDN). -->
+  <link rel="stylesheet" href="/static/vendor/fonts.css" />
   <link rel="stylesheet" href="/static/style.css" />
-  <script
-    src="https://cdn.jsdelivr.net/npm/@niivue/niivue@0.46.0/dist/niivue.umd.js"
-    onerror="this.onerror=null;this.src='https://unpkg.com/@niivue/niivue@0.46.0/dist/niivue.umd.js';"
-  ></script>
+  <link rel="stylesheet" href="/static/vendor/tailwind.css" />
+  <script src="/static/vendor/niivue.umd.js"></script>
 </head>
 <body class="min-h-screen overflow-y-auto bg-[#09090b] text-zinc-100 antialiased flex flex-col">
 
@@ -403,6 +376,6 @@
 
   </main>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

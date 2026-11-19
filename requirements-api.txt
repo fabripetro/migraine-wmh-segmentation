@@ -1,0 +1,24 @@
+# Runtime dependencies of the FastAPI web workstation / Docker image (no Streamlit, pandas or plotly).
+
+# Core deep learning stack
+torch>=2.2
+monai>=1.3.2
+
+# Medical imaging I/O and processing
+nibabel>=5.2
+numpy>=1.26,<3
+scipy>=1.11
+connected-components-3d>=3.14
+HD-BET>=1.0
+
+# Configuration, logging and utilities
+pyyaml>=6.0
+tqdm>=4.66
+
+# FastAPI backend & PDF clinical reporting
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pydantic>=2.6
+reportlab>=4.0
+matplotlib>=3.8

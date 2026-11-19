@@ -9,8 +9,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import threading
+import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
@@ -177,6 +179,97 @@ def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
             _BATCHES[batch_id] = state
         return state
     return None
+
+
+def _job_ttl_seconds() -> float:
+    """Retention period for finished jobs (``WMH_JOB_TTL_HOURS``, default 24h; <= 0 disables cleanup)."""
+    try:
+        return float(os.environ.get("WMH_JOB_TTL_HOURS", "24")) * 3600.0
+    except ValueError:
+        return 24.0 * 3600.0
+
+
+def _cleanup_interval_seconds() -> float:
+    try:
+        return max(30.0, float(os.environ.get("WMH_CLEANUP_INTERVAL_MIN", "15")) * 60.0)
+    except ValueError:
+        return 15.0 * 60.0
+
+
+def _last_activity(path: Path) -> float:
+    """Newest mtime among a directory and its top-level entries (or the file mtime)."""
+    try:
+        latest = path.stat().st_mtime
+        if path.is_dir():
+            for child in path.iterdir():
+                try:
+                    latest = max(latest, child.stat().st_mtime)
+                except OSError:
+                    continue
+        return latest
+    except OSError:
+        return time.time()
+
+
+def cleanup_expired_jobs(ttl_seconds: float, now: float | None = None) -> dict[str, int]:
+    """Delete job directories / batch files idle for longer than ``ttl_seconds`` (PHI hygiene + disk space).
+
+    Jobs still ``queued``/``processing`` are only reclaimed after twice the TTL (orphans of a crashed worker).
+    """
+    removed = {"jobs": 0, "batches": 0}
+    if ttl_seconds <= 0:
+        return removed
+    now = time.time() if now is None else now
+
+    for job_dir in list(JOBS_ROOT.iterdir()) if JOBS_ROOT.exists() else []:
+        job_id = job_dir.name
+        if not job_dir.is_dir() or not _is_valid_hex_id(job_id):
+            continue
+        age = now - _last_activity(job_dir)
+        if age <= ttl_seconds:
+            continue
+        with _JOBS_LOCK:
+            cached = _JOBS.get(job_id)
+        if cached and cached.get("status") in ("queued", "processing") and age <= 2 * ttl_seconds:
+            continue
+        lock = _get_job_lock(job_id)
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        finally:
+            lock.release()
+        with _JOBS_LOCK:
+            _JOBS.pop(job_id, None)
+            _JOB_FILE_LOCKS.pop(job_id, None)
+        removed["jobs"] += 1
+
+    for batch_file in list(BATCHES_ROOT.glob("*.json*")) if BATCHES_ROOT.exists() else []:
+        stem = batch_file.name.split(".")[0]
+        if not batch_file.is_file() or not _is_valid_hex_id(stem):
+            continue
+        if now - _last_activity(batch_file) <= ttl_seconds:
+            continue
+        try:
+            batch_file.unlink()
+        except OSError:
+            continue
+        with _JOBS_LOCK:
+            _BATCHES.pop(stem, None)
+        removed["batches"] += 1
+
+    if removed["jobs"] or removed["batches"]:
+        logger.info("TTL cleanup removed %d job(s) and %d batch file(s).", removed["jobs"], removed["batches"])
+    return removed
+
+
+async def _cleanup_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(cleanup_expired_jobs, _job_ttl_seconds())
+        except Exception:  # pragma: no cover - never let housekeeping kill the server
+            logger.exception("TTL cleanup failed")
+        await asyncio.sleep(_cleanup_interval_seconds())
 
 
 _SKIP_DIR_PARTS = {"", ".", "/", "anat", "pre", "orig", "flair", "training", "test", "images", "scans"}
@@ -397,7 +490,12 @@ def _build_batch_response(batch_state: dict[str, Any]) -> BatchStatusResponse:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     get_engine()
-    yield
+    cleanup_task = asyncio.create_task(_cleanup_loop()) if _job_ttl_seconds() > 0 else None
+    try:
+        yield
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
 
 
 app = FastAPI(

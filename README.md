@@ -70,6 +70,12 @@ Open **`http://127.0.0.1:8000`** in your browser — or follow **[`USER_GUIDE.md
 docker compose up --build       # mounts ./checkpoints read-only, exposes port 8000
 curl http://localhost:8000/api/v1/health
 ```
+The image is **slim** (CPU PyTorch + web runtime only, see [`requirements-api.txt`](requirements-api.txt); Streamlit/pandas/plotly live in [`requirements-dev.txt`](requirements-dev.txt)).
+
+**Hospital-ready behaviour**
+* **100% offline UI** — NiiVue, compiled Tailwind CSS and fonts are vendored in [`frontend/vendor/`](frontend/vendor); no CDN or internet access is needed in the browser.
+* **Automatic data retention** — job inputs, masks and reports in `WMH_JOBS_DIR` are deleted after `WMH_JOB_TTL_HOURS` of inactivity (default `24`, `0` disables; sweep every `WMH_CLEANUP_INTERVAL_MIN`, default `15`).
+* **Shareable results** — the viewer URL keeps `?job=<id>`, so a completed analysis can be reopened or bookmarked until it expires.
 
 ---
 
@@ -164,8 +170,9 @@ migraine-wmh-segmentation/
 │   └── schemas.py              # Pydantic v2 response & provenance schemas
 ├── frontend/
 │   ├── index.html              # Dark-mode PACS SPA + NiiVue WebGL2 viewport
-│   ├── app.js                  # Drag & drop (NIfTI/DICOM/.zip), polling, live QC, lesion jump
-│   └── style.css               # Custom dark theme & WebGL layout
+│   ├── app.js                  # Drag & drop (NIfTI/DICOM/.zip), polling, live QC, lesion jump, ?job= deep link
+│   ├── style.css               # Custom dark theme & WebGL layout
+│   └── vendor/                 # Offline assets: NiiVue, compiled Tailwind CSS, Inter / JetBrains Mono fonts
 ├── src/
 │   ├── dicom_utils.py          # Pure-Python DICOM Part 10 parser/writer, auto-FLAIR, LPS+→RAS+
 │   ├── inference_engine.py     # Standalone WMHInferenceEngine (TTA, HD-BET fallback, cc3d, biomarkers)
@@ -185,7 +192,7 @@ migraine-wmh-segmentation/
 ├── checkpoints/                # Place best_model_segresnet.pth here
 ├── USER_GUIDE.md               # Non-technical English User Guide for clinicians
 ├── Dockerfile & docker-compose.yml
-└── requirements.txt
+└── requirements.txt            # = requirements-api.txt (runtime/Docker) + requirements-dev.txt (Streamlit, tests)
 ```
 
 ---

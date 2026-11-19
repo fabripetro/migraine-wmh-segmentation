@@ -14,3 +14,7 @@ checkpoints/last_model.pth
 checkpoints/best_model_synthetic.pth
 .pytest_cache/
 .DS_Store
+tests/
+docs/
+.github/
+requirements-dev.txt
