@@ -29,7 +29,7 @@ import scipy.ndimage as ndi
 import torch
 from monai.data import MetaTensor
 from monai.inferers import sliding_window_inference
-from monai.transforms import Invertd
+from monai.transforms import Compose, Invertd, InvertibleTransform, NormalizeIntensityd
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -525,6 +525,24 @@ def recompute_filtered_result(
     return updated
 
 
+def _spatial_invert_transforms(pre_transforms: Compose) -> Compose:
+    """Return a Compose containing only spatial invertible transforms for Invertd.
+
+    Newer MONAI releases make ``NormalizeIntensityd`` an ``InvertibleTransform``;
+    passing intensity transforms to ``Invertd`` attempts to un-normalize 2-channel
+    softmax probabilities using 1-channel FLAIR z-score statistics (raising
+    ``IndexError`` or corrupting probability values).
+    """
+    spatial = [
+        t
+        for t in pre_transforms.flatten().transforms
+        if isinstance(t, InvertibleTransform)
+        and not isinstance(t, NormalizeIntensityd)
+        and ".intensity." not in type(t).__module__
+    ]
+    return Compose(spatial)
+
+
 class WMHInferenceEngine:
     """Loads a trained WMH checkpoint and runs 3D FLAIR segmentation + biomarker extraction."""
 
@@ -567,6 +585,7 @@ class WMHInferenceEngine:
             m_model.load_state_dict(ckpt["model_state_dict"])
             m_model.eval()
             m_pre = get_inference_transforms(m_cfg)
+            m_spatial_pre = _spatial_invert_transforms(m_pre)
             self.members.append({
                 "path": resolved_ckpt,
                 "sha256": file_sha256(resolved_ckpt),
@@ -575,8 +594,8 @@ class WMHInferenceEngine:
                 "cfg": m_cfg,
                 "model": m_model,
                 "pre": m_pre,
-                "post": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=False, to_tensor=True),
-                "post_nearest": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=True, to_tensor=True),
+                "post": Invertd(keys="pred", transform=m_spatial_pre, orig_keys="image", nearest_interp=False, to_tensor=True),
+                "post_nearest": Invertd(keys="pred", transform=m_spatial_pre, orig_keys="image", nearest_interp=True, to_tensor=True),
                 "use_amp": bool(m_cfg["training"].get("amp", True)) and self.device.type == "cuda" and torch.cuda.is_bf16_supported(),
             })
 
@@ -677,6 +696,12 @@ class WMHInferenceEngine:
                     probs = 0.5 * (probs + probs_flip)
 
             data["image"] = data["image"].cpu()
+            if isinstance(data["image"], MetaTensor) and data["image"].applied_operations:
+                data["image"].applied_operations = [
+                    op
+                    for op in data["image"].applied_operations
+                    if not (isinstance(op, dict) and op.get("class") == "NormalizeIntensity")
+                ]
             data_lin = dict(data)
             data_lin["pred"] = MetaTensor(probs.clone())
             inv_linear = np.asarray(member["post"](data_lin)["pred"].detach().cpu().numpy()[1], dtype=np.float32)

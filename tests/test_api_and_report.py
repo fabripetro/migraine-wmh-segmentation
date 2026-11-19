@@ -195,9 +195,25 @@ class ApiAndFrontendTests(unittest.TestCase):
             self.assertEqual(b_resp.status_code, 200)
             b_data = b_resp.json()
             self.assertEqual(b_data["total_subjects"], 1)
+            b_status = client.get(f"/api/v1/batch/{b_data['batch_id']}").json()
+            self.assertEqual(b_status["status"], "completed", msg=f"Batch failed: {b_status}")
+            self.assertEqual(b_status["completed_subjects"], 1)
+            self.assertEqual(b_status["failed_subjects"], 0)
+            self.assertEqual(
+                b_status["items"][0]["status"],
+                "completed",
+                msg=f"Batch item failed: {b_status['items'][0].get('error')}",
+            )
             csv_resp = client.get(f"/api/v1/batch/{b_data['batch_id']}/export.csv")
             self.assertEqual(csv_resp.status_code, 200)
-            self.assertIn("tta", csv_resp.text.splitlines()[0].split(","))
+            csv_lines = csv_resp.text.splitlines()
+            self.assertEqual(len(csv_lines), 2)
+            header = csv_lines[0].split(",")
+            row = csv_lines[1].split(",")
+            self.assertIn("status", header)
+            self.assertIn("tta", header)
+            self.assertEqual(row[header.index("status")], "completed")
+            self.assertEqual(row[header.index("tta")], "True")
 
             # 6. Upload cap -> HTTP 413
             prev_cap = os.environ.get("WMH_MAX_UPLOAD_BYTES")

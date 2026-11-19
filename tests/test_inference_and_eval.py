@@ -8,11 +8,15 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import torch
+from monai.data import MetaTensor
+from monai.transforms import Compose, InvertibleTransform, NormalizeIntensityd, Orientationd, Spacingd
 
 from src.evaluate import compute_challenge_metrics
 from src.inference import WMHSegmenter, format_report
 from src.inference_engine import (
     WMHInferenceEngine,
+    _spatial_invert_transforms,
     compute_morphological_brain_mask,
     filter_wmh_clusters,
     recompute_filtered_result,
@@ -92,6 +96,12 @@ class InferenceAndEvalTests(unittest.TestCase):
                 tta=True,
             )
             self.assertTrue(mask_path.exists() and labels_path.exists() and prob_path.exists())
+            prob_nii = nib.load(str(prob_path))
+            prob_arr = np.asarray(prob_nii.get_fdata(dtype=np.float32))
+            self.assertEqual(prob_arr.shape, nib.load(str(scan)).shape[:3])
+            self.assertTrue(np.all(np.isfinite(prob_arr)))
+            self.assertGreaterEqual(float(prob_arr.min()), -1e-4)
+            self.assertLessEqual(float(prob_arr.max()), 1.0 + 1e-4)
             prov = res["provenance"]
             self.assertTrue(prov["tta"])
             self.assertTrue(prov["skull_strip"])
@@ -131,6 +141,46 @@ class InferenceAndEvalTests(unittest.TestCase):
             report_text = format_report(seg_out["biomarkers"])
             self.assertIn("PWMH / DWMH", report_text)
             self.assertIn("TTA / Skull-strip", report_text)
+
+    def test_spatial_invert_transforms_excludes_invertible_intensity(self) -> None:
+        class _FakeInvertibleNormalize(NormalizeIntensityd, InvertibleTransform):
+            def inverse(self, data):
+                raise AssertionError("Intensity inverse must never be called!")
+
+        comp = Compose(
+            [
+                Orientationd(keys="image", axcodes="RAS"),
+                Spacingd(keys="image", pixdim=(1.0, 1.0, 1.0)),
+                _FakeInvertibleNormalize(keys="image", nonzero=True, channel_wise=True),
+            ]
+        )
+        spatial_only = _spatial_invert_transforms(comp)
+        inner = list(spatial_only.flatten().transforms)
+        self.assertEqual(len(inner), 2)
+        self.assertIsInstance(inner[0], Orientationd)
+        self.assertIsInstance(inner[1], Spacingd)
+        self.assertFalse(any(isinstance(t, _FakeInvertibleNormalize) for t in inner))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = make_tiny_checkpoint(root / "ckpt_inv.pth", seed=11)
+            scan = make_synthetic_flair_nifti(root / "oblique_lps.nii.gz", shape=(28, 28, 20), oblique=True, lps=True)
+            orig_shape = nib.load(str(scan)).shape[:3]
+            engine = WMHInferenceEngine(checkpoint_path=ckpt, device="cpu")
+            member = engine.members[0]
+            data = member["pre"]({"image": str(scan)})
+            data["image"].applied_operations.append(
+                {"class": "NormalizeIntensity", "id": 999999, "extra_info": {"subs": [10.0], "divs": [2.0]}}
+            )
+            spatial_shape = tuple(data["image"].shape[1:])
+            probs = torch.full((2, *spatial_shape), 0.25, dtype=torch.float32)
+            probs[1] = 0.75
+            data_post = {"image": data["image"], "pred": MetaTensor(probs)}
+            inverted = member["post"](data_post)["pred"].detach().cpu().numpy()[1]
+            self.assertEqual(inverted.shape, orig_shape)
+            self.assertTrue(np.all(np.isfinite(inverted)))
+            self.assertGreaterEqual(float(inverted.min()), -1e-4)
+            self.assertLessEqual(float(inverted.max()), 1.0 + 1e-4)
 
 
 if __name__ == "__main__":
