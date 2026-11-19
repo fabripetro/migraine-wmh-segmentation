@@ -180,11 +180,16 @@ def format_markdown_table(by_scanner: dict[str, dict[str, Any]], overall: dict[s
 
 
 def parse_args() -> argparse.Namespace:
+    default_ckpt = (
+        "checkpoints/best_model_segresnet.pth"
+        if (ROOT / "checkpoints" / "best_model_segresnet.pth").exists()
+        else "checkpoints/best_model.pth"
+    )
     p = argparse.ArgumentParser(description="Evaluate trained WMH model across multi-scanner test sets.")
     p.add_argument("--data_dir", type=str, default="data/real/doi-10.34894-aecrsd/test")
-    p.add_argument("--checkpoint", type=str, nargs="+", default=["checkpoints/best_model.pth"])
+    p.add_argument("--checkpoint", type=str, nargs="+", default=[default_ckpt])
     p.add_argument("--device", type=str, default="auto")
-    p.add_argument("--threshold", type=float, default=0.42)
+    p.add_argument("--threshold", type=float, default=0.45)
     p.add_argument("--min_voxels", type=int, default=3)
     p.add_argument("--skull_strip", action="store_true")
     p.add_argument("--tta", action="store_true", help="Enable sagittal flip Test-Time Augmentation")
@@ -216,7 +221,9 @@ def main() -> None:
     ckpt_arg = args.checkpoint[0] if len(args.checkpoint) == 1 else args.checkpoint
     engine = WMHInferenceEngine(checkpoint_path=ckpt_arg, device=args.device)
     if args.sw_batch_size is not None:
-        engine.cfg["run"]["sw_batch_size"] = max(1, int(args.sw_batch_size))
+        sw_bs = max(1, int(args.sw_batch_size))
+        for member in engine.members:
+            member["cfg"]["run"]["sw_batch_size"] = sw_bs
 
     connectivity = int(engine.cfg["inference"].get("connectivity", 26))
     raw_min_vox = max(1, int(args.min_voxels))
@@ -240,7 +247,12 @@ def main() -> None:
             use_hdbet=bool(args.skull_strip),
             device=str(engine.device),
         )
-        prob = engine.predict_probability(img_path, tta=bool(args.tta), brain_mask=brain_mask)
+        prob = engine.predict_probability(
+            img_path,
+            tta=bool(args.tta),
+            brain_mask=brain_mask,
+            apply_brain_mask=bool(args.skull_strip),
+        )
         pred_bin = filter_wmh_clusters(
             prob=prob,
             brain_mask=brain_mask,
@@ -302,7 +314,7 @@ def main() -> None:
     payload = {
         "data_dir": str(data_dir),
         "checkpoint": {
-            "path": str(engine.checkpoint_path.name),
+            "path": ", ".join(m["path"].name for m in engine.members),
             "sha256": engine.checkpoint_sha256,
             "model": engine.checkpoint_info["model"],
             "epoch": engine.checkpoint_info["epoch"],

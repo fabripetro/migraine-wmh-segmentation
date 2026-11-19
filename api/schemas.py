@@ -57,6 +57,7 @@ class ProvenanceMetadata(BaseModel):
     voxel_spacing_mm: list[float] = Field(..., min_length=3, max_length=3)
     skull_strip: bool
     skull_strip_method: str
+    tta: bool = False
     qc_filtered: bool = False
     approved_lesion_ids: list[int] | None = None
     timestamp_utc: str

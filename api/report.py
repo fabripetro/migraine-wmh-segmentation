@@ -7,16 +7,15 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 # Ensure matplotlib always has a writable config/cache directory in containers/sandboxes.
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 import cc3d
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib.colors import ListedColormap  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
 import nibabel as nib  # noqa: E402
 import numpy as np  # noqa: E402
 from reportlab.lib import colors  # noqa: E402
@@ -79,7 +78,11 @@ def render_orthogonal_figure(
     mask_can = nib.as_closest_canonical(mask_raw)
 
     img_c = np.asarray(img_can.get_fdata(dtype=np.float32))
+    if img_c.ndim > 3:
+        img_c = np.squeeze(img_c)[..., 0] if np.squeeze(img_c).ndim > 3 else np.squeeze(img_c)
     mask_c = np.asarray(mask_can.dataobj) > 0
+    if mask_c.ndim > 3:
+        mask_c = np.squeeze(mask_c)[..., 0] if np.squeeze(mask_c).ndim > 3 else np.squeeze(mask_c)
     zooms = np.asarray(img_can.header.get_zooms()[:3], dtype=np.float64)
 
     brain = img_c[img_c > 0]
@@ -100,7 +103,9 @@ def render_orthogonal_figure(
         ("Sagittal (L → R)", img_c[cx, :, :].T, mask_c[cx, :, :].T, zooms[2] / max(zooms[1], 1e-3), (cy, cz), f"x={cx}"),
     ]
 
-    fig, axes = plt.subplots(1, 3, figsize=(11.5, 4.0), dpi=200, facecolor="#09090b")
+    fig = Figure(figsize=(11.5, 4.0), dpi=200, facecolor="#09090b")
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(1, 3)
     for ax, (title, img2d, msk2d, aspect, cross, coord_lbl) in zip(axes, planes):
         ax.set_facecolor("#000000")
         ax.imshow(
@@ -136,11 +141,11 @@ def render_orthogonal_figure(
         fontweight="bold",
         y=0.98,
     )
-    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.93])
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.93])
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=fig.get_facecolor())
-    plt.close(fig)
+    fig.clear()
     buf.seek(0)
     return buf
 
@@ -238,7 +243,7 @@ def generate_pdf_report(
     story.append(
         Paragraph(
             f"3D T2-FLAIR White Matter Hyperintensity Volumetry &amp; Anatomical Compartmentalization · "
-            f"Job: <b>{job_id[:12]}</b> · Generated: {timestamp_utc}",
+            f"Job: <b>{xml_escape(job_id[:12])}</b> · Generated: {timestamp_utc}",
             subtitle_style,
         )
     )
@@ -256,7 +261,7 @@ def generate_pdf_report(
         strip_display = f"Disabled ({strip_method} brain mask)"
 
     meta_rows = [
-        ["Input Volume", orig_name, "Voxel Spacing", spacing_str],
+        ["Input Volume", Paragraph(xml_escape(orig_name), body_style), "Voxel Spacing", spacing_str],
         ["Prob. Threshold", f"{float(prob_thr):.2f}", "Min Lesion Size", f"{int(min_vox)} voxels"],
         ["Skull-Stripping", strip_display, "Runtime", f"{summary['inference_time_sec']:.3f} s"],
     ]
@@ -427,17 +432,21 @@ def generate_pdf_report(
     story.append(Spacer(1, 9))
 
     # ---- FAIR Provenance Footer & Disclaimer -------------------------------
-    ckpt_sha = str(provenance.get("checkpoint_sha256", "unknown"))
+    ckpt_name = xml_escape(str(provenance.get("checkpoint_path", "best_model.pth")))
+    ckpt_sha = xml_escape(str(provenance.get("checkpoint_sha256", "unknown")))
+    model_arch = xml_escape(str(provenance.get("model_architecture", "unet")))
+    strip_method_esc = xml_escape(strip_method)
+    tta_flag = bool(provenance.get("tta", params.get("tta", False)))
     qc_flag = bool(provenance.get("qc_filtered", False))
     story.append(
         Paragraph(
             f"<b>FAIR Reproducibility &amp; Provenance:</b> "
-            f"Checkpoint={provenance.get('checkpoint_path', 'best_model.pth')} | "
+            f"Checkpoint={ckpt_name} | "
             f"SHA-256=<font name='Courier'>{ckpt_sha}</font> | "
-            f"Model={provenance.get('model_architecture', 'unet')} | "
+            f"Model={model_arch} | "
             f"prob_threshold={float(prob_thr):.2f} | min_lesion_voxels={int(min_vox)} | "
-            f"voxel_spacing_mm={summary['voxel_spacing_mm']} | skull_strip={bool(strip_flag)} ({strip_method}) | "
-            f"qc_filtered={qc_flag}",
+            f"voxel_spacing_mm={summary['voxel_spacing_mm']} | skull_strip={bool(strip_flag)} ({strip_method_esc}) | "
+            f"tta={tta_flag} | qc_filtered={qc_flag}",
             provenance_style,
         )
     )

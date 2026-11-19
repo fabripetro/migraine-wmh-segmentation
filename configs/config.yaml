@@ -91,6 +91,7 @@ training:
 inference:
   sw_overlap: 0.5              # sliding-window overlap
   sw_mode: gaussian            # blending mode for overlapping windows
+  tta: false                   # sagittal-flip Test-Time Augmentation
   min_lesion_voxels: 3         # connected components smaller than this are removed
   connectivity: 26             # 3D connectivity used by cc3d (6, 18 or 26)
   # Indicative (NOT clinically validated) lesion-load strata, in mm^3.

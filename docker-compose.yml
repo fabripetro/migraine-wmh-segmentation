@@ -5,7 +5,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - WMH_CHECKPOINT_PATH=/app/checkpoints/best_model.pth
+      - WMH_CHECKPOINT_PATH=${WMH_CHECKPOINT_PATH:-}
       - WMH_DEVICE=auto
       - WMH_JOBS_DIR=/tmp/wmh_jobs
       - MPLCONFIGDIR=/tmp/matplotlib

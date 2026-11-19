@@ -85,16 +85,17 @@ def filter_wmh_clusters(
     binary = np.ascontiguousarray(masked_prob >= float(prob_threshold)).astype(np.uint8)
     binary[~brain_mask] = 0
 
-    if raw_min_vox == 3 and voxel_vol >= 2.5:
-        cleaned = cc3d.dust(binary, threshold=2, connectivity=connectivity, in_place=False) > 0
-        punctate_thresh = max(float(prob_threshold), 0.45)
+    if raw_min_vox <= 1:
+        return binary
+
+    cleaned = cc3d.dust(binary, threshold=raw_min_vox, connectivity=connectivity, in_place=False) > 0
+    if raw_min_vox <= 3 and voxel_vol >= 2.5:
+        # Monotonic thick-slice punctate preservation: retain high-confidence (>=0.55) ~3 mm^3 foci
+        # while still dusting weak borderline noise in [prob_threshold, 0.55).
+        punctate_thresh = max(float(prob_threshold), 0.55)
         punctate = (masked_prob >= punctate_thresh) & brain_mask
         return np.ascontiguousarray(cleaned | punctate, dtype=np.uint8)
-
-    if raw_min_vox > 1:
-        cleaned = cc3d.dust(binary, threshold=raw_min_vox, connectivity=connectivity, in_place=False) > 0
-        return np.ascontiguousarray(cleaned, dtype=np.uint8)
-    return binary
+    return np.ascontiguousarray(cleaned, dtype=np.uint8)
 
 
 def validate_flair_volume(nii: nib.Nifti1Image) -> None:
@@ -182,14 +183,15 @@ def compute_morphological_brain_mask(vol: np.ndarray, affine: np.ndarray | None 
         rot = None
         zooms = np.ones(3, dtype=np.float64)
 
-    rx = max(1, int(round(2.2 / max(zooms[0], 0.5))))
-    ry = max(1, int(round(2.2 / max(zooms[1], 0.5))))
-    rz = 0 if zooms[2] >= 2.0 else max(1, int(round(1.5 / max(zooms[2], 0.5))))
+    radii = [0 if z >= 2.0 else max(1, int(round(2.2 / max(z, 0.5)))) for z in zooms]
+    if all(r == 0 for r in radii):
+        radii = [1, 1, 0]
+    rx, ry, rz = radii
     gx, gy, gz = np.ogrid[-rx : rx + 1, -ry : ry + 1, -rz : rz + 1]
     selem = (
-        (gx / max(rx, 1)) ** 2
-        + (gy / max(ry, 1)) ** 2
-        + (0.0 if rz == 0 else (gz / max(rz, 1)) ** 2)
+        (0.0 if rx == 0 else (gx / rx) ** 2)
+        + (0.0 if ry == 0 else (gy / ry) ** 2)
+        + (0.0 if rz == 0 else (gz / rz) ** 2)
     ) <= 1.0
 
     eroded = ndi.binary_erosion(fg, structure=selem, iterations=2)
@@ -210,8 +212,11 @@ def compute_morphological_brain_mask(vol: np.ndarray, affine: np.ndarray | None 
     dilated = ndi.binary_dilation(largest, structure=selem, iterations=2)
     closed = ndi.binary_closing(dilated, structure=selem, iterations=3)
     filled = ndi.binary_fill_holes(closed)
-    for z in range(filled.shape[2]):
-        filled[:, :, z] = ndi.binary_fill_holes(filled[:, :, z])
+    thick_axis = int(np.argmax(zooms))
+    for idx in range(filled.shape[thick_axis]):
+        slc = [slice(None)] * 3
+        slc[thick_axis] = idx
+        filled[tuple(slc)] = ndi.binary_fill_holes(filled[tuple(slc)])
     filled = ndi.binary_fill_holes(filled)
 
     if not np.any(filled):
@@ -572,7 +577,7 @@ class WMHInferenceEngine:
                 "pre": m_pre,
                 "post": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=False, to_tensor=True),
                 "post_nearest": Invertd(keys="pred", transform=m_pre, orig_keys="image", nearest_interp=True, to_tensor=True),
-                "use_amp": bool(m_cfg["training"].get("amp", True)) and self.device.type == "cuda",
+                "use_amp": bool(m_cfg["training"].get("amp", True)) and self.device.type == "cuda" and torch.cuda.is_bf16_supported(),
             })
 
         primary = self.members[0]
@@ -619,7 +624,8 @@ class WMHInferenceEngine:
                 if bv.size > 100:
                     med = float(np.median(bv))
                     p99_bm = float(np.percentile(bv, 99))
-                    bright_out = float(np.mean(raw_arr[~bm] > med))
+                    outside_bm = raw_arr[~bm]
+                    bright_out = float(np.mean(outside_bm > med)) if outside_bm.size > 0 else 0.0
                     if med > 0 and (p99_bm / med) > 2.2 and bright_out > 0.04:
                         hi = float(np.percentile(nz, 92.0))
                         clipped = np.minimum(raw_arr, hi).astype(np.float32)
@@ -636,7 +642,7 @@ class WMHInferenceEngine:
             sw_batch_size = int(m_cfg["run"]["sw_batch_size"])
             sw_overlap = float(icfg["sw_overlap"])
             sw_mode = icfg["sw_mode"]
-            amp_dtype = torch.bfloat16 if (member["use_amp"] and torch.cuda.is_bf16_supported()) else torch.float16
+            amp_dtype = torch.bfloat16 if member["use_amp"] else torch.float32
 
             with torch.amp.autocast(
                 device_type=self.device.type,
@@ -690,6 +696,7 @@ class WMHInferenceEngine:
         _validate: bool = True,
         tta: bool | None = None,
         brain_mask: np.ndarray | None = None,
+        apply_brain_mask: bool = False,
     ) -> np.ndarray:
         """Return the voxel-wise WMH probability map on the ORIGINAL image grid (averaged across ensemble)."""
         input_path = Path(input_path)
@@ -699,17 +706,34 @@ class WMHInferenceEngine:
         if _validate:
             validate_flair_volume(nii_raw)
 
-        with self._lock:
-            acc: np.ndarray | None = None
-            for member in self.members:
-                p = self._predict_member_probability(
-                    member, nii_raw, input_path, tta=tta, brain_mask=brain_mask
-                )
-                acc = p.copy() if acc is None else (acc + p)
-            assert acc is not None
-            if len(self.members) > 1:
-                acc /= float(len(self.members))
-            return np.asarray(acc, dtype=np.float32)
+        tmp_strip_dir: tempfile.TemporaryDirectory[str] | None = None
+        nii_infer = nii_raw
+        path_infer = input_path
+        if apply_brain_mask and brain_mask is not None:
+            raw_vol = np.asarray(nii_raw.get_fdata(dtype=np.float32))
+            if raw_vol.ndim > 3:
+                raw_vol = np.squeeze(raw_vol)[..., 0] if np.squeeze(raw_vol).ndim > 3 else np.squeeze(raw_vol)
+            stripped = raw_vol * brain_mask.astype(np.float32)
+            tmp_strip_dir = tempfile.TemporaryDirectory(prefix="wmh_strip_")
+            path_infer = Path(tmp_strip_dir.name) / "stripped.nii.gz"
+            save_mask(stripped, nii_raw, path_infer, dtype=np.float32)
+            nii_infer = nib.load(str(path_infer))
+
+        try:
+            with self._lock:
+                acc: np.ndarray | None = None
+                for member in self.members:
+                    p = self._predict_member_probability(
+                        member, nii_infer, path_infer, tta=tta, brain_mask=brain_mask
+                    )
+                    acc = p.copy() if acc is None else (acc + p)
+                assert acc is not None
+                if len(self.members) > 1:
+                    acc /= float(len(self.members))
+                return np.asarray(acc, dtype=np.float32)
+        finally:
+            if tmp_strip_dir is not None:
+                tmp_strip_dir.cleanup()
 
     def predict(
         self,
@@ -721,6 +745,7 @@ class WMHInferenceEngine:
         output_labels_path: str | Path | None = None,
         output_brain_mask_path: str | Path | None = None,
         tta: bool | None = None,
+        output_prob_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Run 3D WMH segmentation, save masks, and return quantitative & anatomical biomarkers."""
         t0 = time.perf_counter()
@@ -749,7 +774,15 @@ class WMHInferenceEngine:
         brain_volume_ml = brain_volume_mm3 / 1000.0
 
         # 2. Sliding-window inference on native volume (matching training intensity normalization)
-        prob = self.predict_probability(in_path, _validate=False, tta=tta, brain_mask=brain_mask)
+        icfg = self.cfg["inference"]
+        use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
+        prob = self.predict_probability(
+            in_path,
+            _validate=False,
+            tta=use_tta,
+            brain_mask=brain_mask,
+            apply_brain_mask=bool(skull_strip),
+        )
 
         if prob.shape != nii.shape[:3]:
             raise RuntimeError(
@@ -757,7 +790,6 @@ class WMHInferenceEngine:
             )
 
         # 3. Thresholding & Physical-Volume-Aware 3D Connected Components
-        icfg = self.cfg["inference"]
         connectivity = int(icfg.get("connectivity", 26))
         cleaned = filter_wmh_clusters(
             prob=prob,
@@ -797,10 +829,20 @@ class WMHInferenceEngine:
             spacing_arr = np.asarray(voxel_spacing_mm, dtype=np.float64)
 
             raw_items: list[dict[str, Any]] = []
+            bboxes = stats.get("bounding_boxes")
             for idx in range(1, n_lesions + 1):
-                comp_mask = labels == idx
                 com = np.asarray(stats["centroids"][idx], dtype=np.float64)
-                comp_coords = np.argwhere(comp_mask)
+                if bboxes is not None:
+                    bbox = bboxes[idx]
+                    sub_mask = labels[bbox] == idx
+                    local_coords = np.argwhere(sub_mask)
+                    offset = np.array([bbox[0].start, bbox[1].start, bbox[2].start], dtype=np.int64)
+                    comp_coords = local_coords + offset
+                    min_vent_dist = float(dist_mm[bbox][sub_mask].min()) if local_coords.size > 0 else 0.0
+                else:
+                    comp_mask = labels == idx
+                    comp_coords = np.argwhere(comp_mask)
+                    min_vent_dist = float(dist_mm[comp_mask].min()) if comp_coords.size > 0 else 0.0
                 if comp_coords.size > 0:
                     scaled_diff = (comp_coords - com) * spacing_arr
                     nearest_idx = int(np.argmin(np.sum(scaled_diff ** 2, axis=1)))
@@ -828,7 +870,6 @@ class WMHInferenceEngine:
                     hemisphere = "Right"
 
                 centroid_ras_mm = nib.affines.apply_affine(ref_img.affine, centroid_vox)
-                min_vent_dist = float(dist_mm[comp_mask].min())
                 location = "PWMH" if min_vent_dist <= 10.0 else "DWMH"
                 ras_rounded = [round(float(c), 2) for c in centroid_ras_mm]
                 vox_rounded = [round(float(c), 2) for c in centroid_vox]
@@ -876,6 +917,8 @@ class WMHInferenceEngine:
             save_mask(cleaned, ref_img, output_mask_path, dtype=np.uint8)
         if output_labels_path is not None:
             save_mask(relabeled, ref_img, output_labels_path, dtype=np.int32)
+        if output_prob_path is not None:
+            save_mask(prob, ref_img, output_prob_path, dtype=np.float32)
 
         elapsed = time.perf_counter() - t0
         thresholds = icfg.get("lesion_load_thresholds_mm3")
@@ -891,14 +934,15 @@ class WMHInferenceEngine:
         )
 
         provenance = {
-            "checkpoint_path": str(self.checkpoint_path.name),
+            "checkpoint_path": ", ".join(m["path"].name for m in self.members),
             "checkpoint_sha256": self.checkpoint_sha256,
-            "model_architecture": str(self.cfg["model"]["name"]),
+            "model_architecture": str(self.checkpoint_info["model"]),
             "prob_threshold": float(prob_threshold),
             "min_lesion_voxels": max(1, int(min_lesion_voxels)),
             "voxel_spacing_mm": voxel_spacing_mm,
             "skull_strip": bool(skull_strip),
             "skull_strip_method": strip_method,
+            "tta": bool(use_tta),
             "qc_filtered": False,
             "approved_lesion_ids": [item["id"] for item in lesions],
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -9,6 +9,7 @@ or (backward compatible):
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -30,9 +31,25 @@ if str(ROOT) not in sys.path:
 from src.inference_engine import WMHInferenceEngine  # noqa: E402
 
 DATA_DIR = ROOT / "data"
-DEFAULT_CKPT = ROOT / "checkpoints" / "best_model.pth"
-LABEL_HINTS = ("label", "mask", "wmh", "seg", "pred", "prob", "3dt1", "t1")
+DEFAULT_CKPT = (
+    ROOT / "checkpoints" / "best_model_segresnet.pth"
+    if (ROOT / "checkpoints" / "best_model_segresnet.pth").exists()
+    else ROOT / "checkpoints" / "best_model.pth"
+)
+LABEL_HINTS = ("label", "labels", "mask", "masks", "wmh", "seg", "segmentation", "pred", "prob", "3dt1", "t1", "t1w")
+_LABEL_TOKEN_SET = frozenset(LABEL_HINTS)
 CATEGORY_COLORS = {"Low": "#689f38", "Moderate": "#f9a825", "High": "#c62828"}
+
+
+def _is_excluded_nifti(filename: str) -> bool:
+    low = filename.lower()
+    stem = low[:-7] if low.endswith(".nii.gz") else (low[:-4] if low.endswith(".nii") else low)
+    tokens = {tok for tok in re.split(r"[_\-\s.]+", stem) if tok}
+    if tokens & (_LABEL_TOKEN_SET - {"wmh"}):
+        return True
+    if "wmh" in tokens and "flair" not in tokens:
+        return True
+    return False
 
 
 @st.cache_resource(show_spinner="Loading model...")
@@ -54,7 +71,7 @@ def list_local_scans() -> list[Path]:
         p
         for p in sorted(DATA_DIR.rglob("*.nii*"))
         if p.name.endswith((".nii", ".nii.gz"))
-        and not any(h in p.name.lower() for h in LABEL_HINTS)
+        and not _is_excluded_nifti(p.name)
         and (p.name.lower() in ("flair.nii.gz", "flair.nii") or "flair" in p.name.lower())
         and "additional_annotations" not in p.relative_to(DATA_DIR).parts
         and "test" not in p.relative_to(DATA_DIR).parts
@@ -82,8 +99,12 @@ def to_canonical(volume: np.ndarray, affine: np.ndarray) -> tuple[np.ndarray, np
     return np.asarray(img.dataobj), np.asarray(img.header.get_zooms()[:3], dtype=float)
 
 
-def dice(a: np.ndarray, b: np.ndarray) -> float:
-    a_bin, b_bin = a > 0, b > 0
+def dice(a: np.ndarray, b: np.ndarray, valid_mask: np.ndarray | None = None) -> float:
+    a_bin = a > 0
+    b_bin = (b == 1) if np.any((b != 0) & (b != 1)) else (b > 0)
+    if valid_mask is not None:
+        a_bin = a_bin & valid_mask
+        b_bin = b_bin & valid_mask
     denom = a_bin.sum() + b_bin.sum()
     return float(2 * np.logical_and(a_bin, b_bin).sum() / denom) if denom else 1.0
 
@@ -206,7 +227,7 @@ def _run_sidebar() -> tuple[str, str, str, Path | None, int, float, float, bool]
     st.sidebar.markdown("---")
     st.sidebar.subheader("Post-processing")
     min_voxels = st.sidebar.slider("Min lesion size (voxels)", 1, 50, 3)
-    threshold = st.sidebar.slider("Probability threshold", 0.05, 0.95, 0.5, 0.05)
+    threshold = st.sidebar.slider("Probability threshold", 0.05, 0.95, 0.45, 0.05)
     opacity = st.sidebar.slider("Overlay opacity", 0.0, 1.0, 0.55, 0.05)
     run = st.sidebar.button(
         "▶ Run analysis", type="primary", width="stretch", disabled=scan_path is None
@@ -259,8 +280,10 @@ def _render_results(analysis: dict[str, Any], opacity: float) -> None:
     )
 
     if analysis["gt"] is not None:
+        gt_raw = analysis.get("gt_raw")
+        valid_mask = (gt_raw != 2) if gt_raw is not None else None
         st.success(
-            f"Reference label found → Dice vs ground truth: **{dice(analysis['mask'], analysis['gt']):.3f}**"
+            f"Reference label found → Dice vs ground truth: **{dice(analysis['mask'], analysis['gt'], valid_mask=valid_mask):.3f}**"
         )
 
     st.subheader("Multiplanar viewer")
@@ -381,9 +404,11 @@ def _render_results(analysis: dict[str, Any], opacity: float) -> None:
         mime="application/json",
         width="stretch",
     )
+    scan_ref = Path(analysis["scan"]) if analysis.get("scan") else None
+    ref_nii = nib.load(str(scan_ref)) if (scan_ref is not None and scan_ref.exists()) else None
     d2.download_button(
         "⬇ Lesion mask (.nii.gz)",
-        nifti_bytes(analysis["mask"], analysis["affine"]),
+        nifti_bytes(analysis["mask"], analysis["affine"], reference=ref_nii),
         file_name="wmh_mask.nii.gz",
         mime="application/gzip",
         width="stretch",
@@ -428,6 +453,7 @@ def main() -> None:
 
         nii = nib.load(str(scan_path))
         gt_path = find_ground_truth(scan_path) if source == "Choose from data/" else None
+        gt_raw = np.asarray(nib.load(str(gt_path)).dataobj) if gt_path else None
         st.session_state["analysis"] = {
             "scan": str(scan_path),
             "image": np.asarray(nii.get_fdata(dtype=np.float32)),
@@ -435,7 +461,8 @@ def main() -> None:
             "orientation": "".join(nib.aff2axcodes(nii.affine)),
             "mask": mask_arr,
             "result": result,
-            "gt": np.asarray(nib.load(str(gt_path)).dataobj) == 1 if gt_path else None,
+            "gt_raw": gt_raw,
+            "gt": (gt_raw == 1) if gt_raw is not None else None,
         }
 
     analysis = st.session_state.get("analysis")

@@ -214,10 +214,20 @@ def main() -> None:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            if scheduler.T_max != n_epochs:
+                scheduler.T_max = n_epochs
+                t = min(max(scheduler.last_epoch, 0), n_epochs)
+                for pg, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
+                    pg["lr"] = scheduler.eta_min + (base_lr - scheduler.eta_min) * (
+                        1.0 + math.cos(math.pi * t / max(n_epochs, 1))
+                    ) / 2.0
+                scheduler._last_lr = [pg["lr"] for pg in optimizer.param_groups]
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_dice = float(ckpt.get("best_dice", -1.0))
         best_epoch = int(ckpt.get("best_epoch", 0))
         logger.info("Resumed from %s (epoch %d, best Dice %.4f)", args.resume, start_epoch - 1, best_dice)
+        if start_epoch > n_epochs:
+            logger.warning("Checkpoint already reached epoch %d >= target epochs (%d).", start_epoch - 1, n_epochs)
 
     # ---- Bookkeeping ---------------------------------------------------------
     with open(out_dir / "split.json", "w", encoding="utf-8") as fh:

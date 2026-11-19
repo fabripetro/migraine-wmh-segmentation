@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -54,20 +55,41 @@ BATCHES_ROOT = JOBS_ROOT / "batches"
 BATCHES_ROOT.mkdir(parents=True, exist_ok=True)
 
 _PREFERRED_DEFAULT_CKPT = (
-    "checkpoints/best_model_segresnet.pth"
-    if Path("checkpoints/best_model_segresnet.pth").exists()
-    else "checkpoints/best_model.pth"
+    str(ROOT / "checkpoints" / "best_model_segresnet.pth")
+    if (ROOT / "checkpoints" / "best_model_segresnet.pth").exists()
+    else str(ROOT / "checkpoints" / "best_model.pth")
 )
-DEFAULT_CHECKPOINT = os.environ.get("WMH_CHECKPOINT_PATH", _PREFERRED_DEFAULT_CKPT)
-DEFAULT_DEVICE = os.environ.get("WMH_DEVICE", "auto")
+DEFAULT_CHECKPOINT = os.environ.get("WMH_CHECKPOINT_PATH") or _PREFERRED_DEFAULT_CKPT
+DEFAULT_DEVICE = os.environ.get("WMH_DEVICE") or "auto"
+
+MAX_UPLOAD_BYTES = int(os.environ.get("WMH_MAX_UPLOAD_BYTES", str(512 * 1024 * 1024)))
+MAX_ZIP_UNCOMPRESSED_BYTES = int(os.environ.get("WMH_MAX_ZIP_UNCOMPRESSED_BYTES", str(1024 * 1024 * 1024)))
+MAX_ZIP_FILES = int(os.environ.get("WMH_MAX_ZIP_FILES", "4000"))
+MAX_ZIP_MEMBER_BYTES = int(os.environ.get("WMH_MAX_ZIP_MEMBER_BYTES", str(128 * 1024 * 1024)))
+
+_HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE: WMHInferenceEngine | None = None
 _ENGINE_ERROR: str | None = None
 
 _JOBS_LOCK = threading.Lock()
+_JOB_FILE_LOCKS: dict[str, threading.Lock] = {}
 _JOBS: dict[str, dict[str, Any]] = {}
 _BATCHES: dict[str, dict[str, Any]] = {}
+
+
+def _is_valid_hex_id(val: str) -> bool:
+    return bool(_HEX_ID_RE.fullmatch(val or ""))
+
+
+def _get_job_lock(job_id: str) -> threading.Lock:
+    with _JOBS_LOCK:
+        lock = _JOB_FILE_LOCKS.get(job_id)
+        if lock is None:
+            lock = threading.Lock()
+            _JOB_FILE_LOCKS[job_id] = lock
+        return lock
 
 
 def get_engine() -> WMHInferenceEngine | None:
@@ -79,9 +101,11 @@ def get_engine() -> WMHInferenceEngine | None:
         if _ENGINE is not None:
             return _ENGINE
         try:
+            ckpt = os.environ.get("WMH_CHECKPOINT_PATH") or DEFAULT_CHECKPOINT
+            dev = os.environ.get("WMH_DEVICE") or DEFAULT_DEVICE
             _ENGINE = WMHInferenceEngine(
-                checkpoint_path=DEFAULT_CHECKPOINT,
-                device=DEFAULT_DEVICE,
+                checkpoint_path=ckpt,
+                device=dev,
             )
             _ENGINE_ERROR = None
             logger.info(
@@ -99,6 +123,8 @@ def get_engine() -> WMHInferenceEngine | None:
 
 def _save_job_state(job_id: str, state: dict[str, Any]) -> None:
     """Persist job state both in memory and to /tmp/wmh_jobs/{job_id}/job.json."""
+    if not _is_valid_hex_id(job_id):
+        raise ValueError(f"Invalid job ID: {job_id!r}")
     job_file = JOBS_ROOT / job_id / "job.json"
     job_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = job_file.with_suffix(".json.tmp")
@@ -111,6 +137,8 @@ def _save_job_state(job_id: str, state: dict[str, Any]) -> None:
 
 def _load_job_state(job_id: str) -> dict[str, Any] | None:
     """Retrieve job state from memory or disk."""
+    if not _is_valid_hex_id(job_id):
+        return None
     with _JOBS_LOCK:
         if job_id in _JOBS:
             return _JOBS[job_id]
@@ -124,6 +152,8 @@ def _load_job_state(job_id: str) -> dict[str, Any] | None:
 
 
 def _save_batch_state(batch_id: str, state: dict[str, Any]) -> None:
+    if not _is_valid_hex_id(batch_id):
+        raise ValueError(f"Invalid batch ID: {batch_id!r}")
     batch_file = BATCHES_ROOT / f"{batch_id}.json"
     batch_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = batch_file.with_suffix(".json.tmp")
@@ -135,6 +165,8 @@ def _save_batch_state(batch_id: str, state: dict[str, Any]) -> None:
 
 
 def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
+    if not _is_valid_hex_id(batch_id):
+        return None
     with _JOBS_LOCK:
         if batch_id in _BATCHES:
             return _BATCHES[batch_id]
@@ -148,7 +180,19 @@ def _load_batch_state(batch_id: str) -> dict[str, Any] | None:
 
 
 _SKIP_DIR_PARTS = {"", ".", "/", "anat", "pre", "orig", "flair", "training", "test", "images", "scans"}
-_EXCLUDED_NIFTI_HINTS = ("wmh", "label", "mask", "seg", "pred", "prob", "3dt1", "t1w")
+_EXCLUDED_NIFTI_TOKENS = frozenset({
+    "label",
+    "labels",
+    "mask",
+    "masks",
+    "seg",
+    "segmentation",
+    "pred",
+    "prob",
+    "3dt1",
+    "t1",
+    "t1w",
+})
 
 
 def is_valid_flair_filename(member_path: str) -> bool:
@@ -156,16 +200,19 @@ def is_valid_flair_filename(member_path: str) -> bool:
     norm = member_path.replace("\\", "/").strip("/")
     low_path = f"/{norm.lower()}"
     low_name = Path(norm).name.lower()
-    if not (low_name.endswith(".nii.gz") or low_name.endswith(".nii")):
+    if low_name.endswith(".nii.gz"):
+        stem = low_name[:-7]
+    elif low_name.endswith(".nii"):
+        stem = low_name[:-4]
+    else:
         return False
-    if any(hint in low_name for hint in _EXCLUDED_NIFTI_HINTS):
+
+    tokens = {tok for tok in re.split(r"[_\-\s.]+", stem) if tok}
+    if tokens & _EXCLUDED_NIFTI_TOKENS:
         return False
-    if (
-        low_name in ("t1.nii", "t1.nii.gz")
-        or "_t1." in low_name
-        or "-t1." in low_name
-        or "/t1." in low_path
-    ):
+    if "wmh" in tokens and "flair" not in tokens:
+        return False
+    if "/t1." in low_path:
         return False
     return True
 
@@ -202,6 +249,7 @@ def _run_analysis_job(
     min_lesion_voxels: int,
     skull_strip: bool,
     original_filename: str,
+    tta: bool = False,
 ) -> None:
     """Execute 3D inference and generate the PDF clinical-quantitative report."""
     job_dir = input_path.parent
@@ -223,6 +271,7 @@ def _run_analysis_job(
         "prob_threshold": prob_threshold,
         "min_lesion_voxels": min_lesion_voxels,
         "skull_strip": skull_strip,
+        "tta": bool(tta),
     }
     _save_job_state(job_id, base_state)
 
@@ -239,6 +288,7 @@ def _run_analysis_job(
             skull_strip=skull_strip,
             output_labels_path=labels_path,
             output_brain_mask_path=brain_mask_path,
+            tta=bool(tta),
         )
         base_result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
@@ -253,6 +303,7 @@ def _run_analysis_job(
                 "prob_threshold": prob_threshold,
                 "min_lesion_voxels": min_lesion_voxels,
                 "skull_strip": skull_strip,
+                "tta": bool(tta),
             },
         )
         _save_job_state(
@@ -290,6 +341,7 @@ def _run_batch_job(batch_id: str, job_specs: list[dict[str, Any]]) -> None:
             min_lesion_voxels=spec["min_lesion_voxels"],
             skull_strip=spec["skull_strip"],
             original_filename=spec["original_filename"],
+            tta=bool(spec.get("tta", False)),
         )
 
 
@@ -355,10 +407,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_CORS_ORIGINS = [o.strip() for o in os.environ.get("WMH_CORS_ORIGINS", "*").split(",") if o.strip()] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=(_CORS_ORIGINS != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -394,6 +448,7 @@ def _create_queued_job(
     prob_threshold: float,
     min_lesion_voxels: int,
     skull_strip: bool,
+    tta: bool = False,
 ) -> dict[str, Any]:
     lower_name = Path(filename).name.lower()
     ext = ".nii.gz" if lower_name.endswith(".nii.gz") else ".nii"
@@ -421,9 +476,39 @@ def _create_queued_job(
         "prob_threshold": float(prob_threshold),
         "min_lesion_voxels": int(min_lesion_voxels),
         "skull_strip": bool(skull_strip),
+        "tta": bool(tta),
     }
     _save_job_state(job_id, state)
     return state
+
+
+def _upload_limits() -> tuple[int, int, int, int]:
+    return (
+        int(os.environ.get("WMH_MAX_UPLOAD_BYTES", str(MAX_UPLOAD_BYTES))),
+        int(os.environ.get("WMH_MAX_ZIP_UNCOMPRESSED_BYTES", str(MAX_ZIP_UNCOMPRESSED_BYTES))),
+        int(os.environ.get("WMH_MAX_ZIP_FILES", str(MAX_ZIP_FILES))),
+        int(os.environ.get("WMH_MAX_ZIP_MEMBER_BYTES", str(MAX_ZIP_MEMBER_BYTES))),
+    )
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an UploadFile in chunks without exceeding max_bytes."""
+    if max_bytes <= 0:
+        raise HTTPException(status_code=413, detail="Uploaded payload exceeds maximum allowed size.")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file '{upload.filename or 'upload'}' exceeds maximum allowed size ({max_bytes} bytes).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.post("/api/v1/analyze", response_model=AnalyzeQueueResponse)
@@ -433,6 +518,7 @@ async def analyze(
     prob_threshold: float = Form(0.45),
     min_lesion_voxels: int = Form(3),
     skull_strip: bool = Form(False),
+    tta: bool = Form(False),
 ) -> AnalyzeQueueResponse:
     """Upload a 3D T2-FLAIR NIfTI volume or single-exam DICOM .zip archive and queue segmentation."""
     filename = Path(file.filename or "scan.nii.gz").name
@@ -454,13 +540,21 @@ async def analyze(
     if min_lesion_voxels < 1:
         raise HTTPException(status_code=400, detail="min_lesion_voxels must be >= 1.")
 
-    contents = await file.read()
+    max_upload, max_zip_bytes, max_zip_files, max_zip_member = _upload_limits()
+    contents = await _read_upload_limited(file, max_upload)
     if not contents:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     if is_zip:
         try:
-            converted = extract_flair_nifti_from_zip(contents, archive_name=filename)
+            converted = await asyncio.to_thread(
+                extract_flair_nifti_from_zip,
+                contents,
+                archive_name=filename,
+                max_files=max_zip_files,
+                max_total_uncompressed_bytes=max_zip_bytes,
+                max_member_bytes=max_zip_member,
+            )
         except zipfile.BadZipFile as exc:
             raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{filename}': {exc}") from exc
         except ValueError as exc:
@@ -479,6 +573,7 @@ async def analyze(
         prob_threshold=prob_threshold,
         min_lesion_voxels=min_lesion_voxels,
         skull_strip=skull_strip,
+        tta=bool(tta),
     )
 
     background_tasks.add_task(
@@ -492,6 +587,7 @@ async def analyze(
         int(min_lesion_voxels),
         bool(skull_strip),
         filename,
+        bool(tta),
     )
     return AnalyzeQueueResponse(job_id=job_state["job_id"], status="queued")
 
@@ -533,30 +629,33 @@ def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusR
     pdf_path = Path(state["pdf_path"])
     input_path = Path(state["input_path"])
 
-    filtered_result = recompute_filtered_result(
-        base_result=base_result,
-        approved_lesion_ids=payload.approved_lesion_ids,
-        labels_nii_path=labels_path,
-        output_mask_path=mask_path,
-        thresholds=thresholds,
-    )
+    with _get_job_lock(job_id):
+        filtered_result = recompute_filtered_result(
+            base_result=base_result,
+            approved_lesion_ids=payload.approved_lesion_ids,
+            labels_nii_path=labels_path,
+            output_mask_path=mask_path,
+            thresholds=thresholds,
+        )
+        (mask_path.parent / "viewer_mask.nii.gz").unlink(missing_ok=True)
 
-    generate_pdf_report(
-        job_id=job_id,
-        input_path=input_path,
-        mask_path=mask_path,
-        result=filtered_result,
-        output_pdf_path=pdf_path,
-        params={
-            "filename": state.get("original_filename", input_path.name),
-            "prob_threshold": state.get("prob_threshold", 0.5),
-            "min_lesion_voxels": state.get("min_lesion_voxels", 3),
-            "skull_strip": state.get("skull_strip", False),
-        },
-    )
+        generate_pdf_report(
+            job_id=job_id,
+            input_path=input_path,
+            mask_path=mask_path,
+            result=filtered_result,
+            output_pdf_path=pdf_path,
+            params={
+                "filename": state.get("original_filename", input_path.name),
+                "prob_threshold": state.get("prob_threshold", 0.5),
+                "min_lesion_voxels": state.get("min_lesion_voxels", 3),
+                "skull_strip": state.get("skull_strip", False),
+                "tta": state.get("tta", False),
+            },
+        )
 
-    updated_state = {**state, "result": filtered_result}
-    _save_job_state(job_id, updated_state)
+        updated_state = {**state, "result": filtered_result}
+        _save_job_state(job_id, updated_state)
 
     return JobStatusResponse(
         job_id=job_id,
@@ -566,6 +665,75 @@ def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusR
     )
 
 
+def _extract_batch_entries_from_zip(
+    content: bytes,
+    raw_name: str,
+    max_files: int,
+    max_total_uncompressed_bytes: int,
+    max_member_bytes: int,
+) -> list[tuple[str, str, bytes]]:
+    entries: list[tuple[str, str, bytes]] = []
+    nifti_found = 0
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        candidates: list[tuple[zipfile.ZipInfo, str]] = []
+        subjects_with_pre: set[str] = set()
+        file_count = 0
+        total_uncompressed = 0
+        for info in sorted(zf.infolist(), key=lambda x: x.filename):
+            if info.is_dir():
+                continue
+            member_name = info.filename.replace("\\", "/")
+            if "__MACOSX/" in member_name or Path(member_name).name.startswith("._"):
+                continue
+            if ".." in Path(member_name).parts:
+                continue
+            file_count += 1
+            if file_count > max_files:
+                raise ValueError(f"Archive '{raw_name}' exceeds maximum file limit ({max_files}).")
+            if info.file_size > max_member_bytes:
+                raise ValueError(f"Archive member '{member_name}' exceeds maximum size ({max_member_bytes} bytes).")
+            if total_uncompressed + info.file_size > max_total_uncompressed_bytes:
+                raise ValueError(
+                    f"Archive '{raw_name}' exceeds maximum uncompressed size ({max_total_uncompressed_bytes} bytes)."
+                )
+            total_uncompressed += info.file_size
+            if not is_valid_flair_filename(member_name):
+                continue
+            mp = Path(member_name)
+            if mp.parent.name.lower() == "pre":
+                subjects_with_pre.add(str(mp.parent.parent))
+            candidates.append((info, member_name))
+
+        actual_total = 0
+        for info, member_name in candidates:
+            mp = Path(member_name)
+            if mp.parent.name.lower() == "orig" and str(mp.parent.parent) in subjects_with_pre:
+                continue
+            member_bytes = zf.read(info)
+            if len(member_bytes) > max_member_bytes:
+                raise ValueError(f"Archive member '{member_name}' exceeds maximum size ({max_member_bytes} bytes).")
+            actual_total += len(member_bytes)
+            if actual_total > max_total_uncompressed_bytes:
+                raise ValueError(
+                    f"Archive '{raw_name}' exceeds maximum uncompressed size ({max_total_uncompressed_bytes} bytes)."
+                )
+            subj_id = extract_subject_id(member_name)
+            entries.append((subj_id, mp.name, member_bytes))
+            nifti_found += 1
+
+    if nifti_found == 0:
+        converted = extract_flair_nifti_from_zip(
+            content,
+            archive_name=raw_name,
+            max_files=max_files,
+            max_total_uncompressed_bytes=max_total_uncompressed_bytes,
+            max_member_bytes=max_member_bytes,
+        )
+        for conv in converted:
+            entries.append((conv.subject_id, conv.filename, conv.nifti_bytes))
+    return entries
+
+
 @app.post("/api/v1/batch", response_model=BatchStatusResponse)
 async def submit_batch(
     background_tasks: BackgroundTasks,
@@ -573,6 +741,7 @@ async def submit_batch(
     prob_threshold: float = Form(0.45),
     min_lesion_voxels: int = Form(3),
     skull_strip: bool = Form(False),
+    tta: bool = Form(False),
 ) -> BatchStatusResponse:
     """Upload multiple NIfTI scans or a BIDS-structured .zip archive for cohort batch processing."""
     if not (0.0 < prob_threshold < 1.0):
@@ -580,48 +749,29 @@ async def submit_batch(
     if min_lesion_voxels < 1:
         raise HTTPException(status_code=400, detail="min_lesion_voxels must be >= 1.")
 
+    max_upload, max_zip_bytes, max_zip_files, max_zip_member = _upload_limits()
+    total_upload_bytes = 0
     discovered: list[tuple[str, str, bytes]] = []
     loose_dicom_blobs: list[tuple[str, bytes]] = []
     for upload in files:
         raw_name = upload.filename or "scan.nii.gz"
         lower_name = raw_name.lower()
-        content = await upload.read()
+        content = await _read_upload_limited(upload, max_upload - total_upload_bytes)
+        total_upload_bytes += len(content)
         if not content:
             continue
 
         if lower_name.endswith(".zip"):
             try:
-                nifti_found = 0
-                with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                    candidates: list[tuple[zipfile.ZipInfo, str]] = []
-                    subjects_with_pre: set[str] = set()
-                    for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                        if info.is_dir():
-                            continue
-                        member_name = info.filename.replace("\\", "/")
-                        if "__MACOSX/" in member_name or Path(member_name).name.startswith("._"):
-                            continue
-                        if ".." in Path(member_name).parts:
-                            continue
-                        if not is_valid_flair_filename(member_name):
-                            continue
-                        mp = Path(member_name)
-                        if mp.parent.name.lower() == "pre":
-                            subjects_with_pre.add(str(mp.parent.parent))
-                        candidates.append((info, member_name))
-
-                    for info, member_name in candidates:
-                        mp = Path(member_name)
-                        if mp.parent.name.lower() == "orig" and str(mp.parent.parent) in subjects_with_pre:
-                            continue
-                        subj_id = extract_subject_id(member_name)
-                        discovered.append((subj_id, mp.name, zf.read(info)))
-                        nifti_found += 1
-
-                if nifti_found == 0:
-                    converted = extract_flair_nifti_from_zip(content, archive_name=raw_name)
-                    for conv in converted:
-                        discovered.append((conv.subject_id, conv.filename, conv.nifti_bytes))
+                zip_entries = await asyncio.to_thread(
+                    _extract_batch_entries_from_zip,
+                    content,
+                    raw_name,
+                    max_zip_files,
+                    max_zip_bytes,
+                    max_zip_member,
+                )
+                discovered.extend(zip_entries)
             except zipfile.BadZipFile as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid .zip archive '{raw_name}': {exc}") from exc
             except ValueError as exc:
@@ -641,7 +791,8 @@ async def submit_batch(
 
     if loose_dicom_blobs:
         try:
-            converted_loose = convert_dicom_blobs_to_nifti(
+            converted_loose = await asyncio.to_thread(
+                convert_dicom_blobs_to_nifti,
                 loose_dicom_blobs,
                 archive_label=Path(loose_dicom_blobs[0][0]).name,
             )
@@ -671,6 +822,7 @@ async def submit_batch(
             prob_threshold=prob_threshold,
             min_lesion_voxels=min_lesion_voxels,
             skull_strip=skull_strip,
+            tta=bool(tta),
         )
         batch_items.append(
             {
@@ -730,6 +882,7 @@ async def export_batch_csv(batch_id: str) -> Response:
             "prob_threshold",
             "min_lesion_voxels",
             "skull_strip",
+            "tta",
             "checkpoint_sha256",
         ]
     )
@@ -765,6 +918,7 @@ async def export_batch_csv(batch_id: str) -> Response:
                 prov.get("prob_threshold", jstate.get("prob_threshold", "")),
                 prov.get("min_lesion_voxels", jstate.get("min_lesion_voxels", "")),
                 prov.get("skull_strip", jstate.get("skull_strip", "")),
+                prov.get("tta", jstate.get("tta", "")),
                 prov.get("checkpoint_sha256", ""),
             ]
         )
@@ -780,18 +934,31 @@ async def export_batch_csv(batch_id: str) -> Response:
     )
 
 
-def _ensure_canonical_ras_nifti(src_path: Path, dst_path: Path) -> Path:
-    """Return a canonical RAS NIfTI path for WebGL viewing, caching at dst_path when reorientation is needed."""
-    img = nib.load(str(src_path))
-    if nib.aff2axcodes(img.affine) == ("R", "A", "S"):
-        return src_path
-    if dst_path.exists() and dst_path.stat().st_mtime >= src_path.stat().st_mtime:
+def _ensure_canonical_ras_nifti(src_path: Path, dst_path: Path, lock: threading.Lock | None = None) -> Path:
+    """Return a canonical RAS NIfTI path for WebGL viewing, caching atomically at dst_path when reorientation is needed."""
+    def _do() -> Path:
+        img = nib.load(str(src_path))
+        if nib.aff2axcodes(img.affine) == ("R", "A", "S"):
+            return src_path
+        if dst_path.exists() and dst_path.stat().st_mtime_ns >= src_path.stat().st_mtime_ns:
+            return dst_path
+        canon = nib.as_closest_canonical(img)
+        canon.set_sform(canon.affine, code=1)
+        canon.set_qform(canon.affine, code=1)
+        ext = ".nii.gz" if dst_path.name.lower().endswith(".gz") else ".nii"
+        tmp_path = dst_path.with_name(f".{dst_path.stem}.{uuid.uuid4().hex}{ext}")
+        try:
+            nib.save(canon, str(tmp_path))
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return dst_path
-    canon = nib.as_closest_canonical(img)
-    canon.set_sform(canon.affine, code=1)
-    canon.set_qform(canon.affine, code=1)
-    nib.save(canon, str(dst_path))
-    return dst_path
+
+    if lock is not None:
+        with lock:
+            return _do()
+    return _do()
 
 
 @app.get("/api/v1/jobs/{job_id}/input")
@@ -803,16 +970,27 @@ async def get_job_input(job_id: str, viewer: bool = False) -> FileResponse:
     input_path = Path(state["input_path"])
     if not input_path.exists():
         raise HTTPException(status_code=404, detail="Input volume not found.")
-    serve_path = (
-        _ensure_canonical_ras_nifti(input_path, input_path.parent / "viewer_input.nii.gz")
-        if viewer
-        else input_path
-    )
-    media = "application/gzip" if serve_path.name.endswith(".gz") else "application/octet-stream"
+    if viewer:
+        viewer_ext = ".nii.gz" if input_path.name.lower().endswith(".gz") else ".nii"
+        serve_path = await asyncio.to_thread(
+            _ensure_canonical_ras_nifti,
+            input_path,
+            input_path.parent / f"viewer_input{viewer_ext}",
+            _get_job_lock(job_id),
+        )
+    else:
+        serve_path = input_path
+    is_gz = serve_path.name.lower().endswith(".gz")
+    media = "application/gzip" if is_gz else "application/octet-stream"
+    orig_name = state.get("original_filename") or serve_path.name
+    if is_gz and not orig_name.lower().endswith(".gz"):
+        orig_name = f"{orig_name}.gz"
+    elif not is_gz and orig_name.lower().endswith(".gz"):
+        orig_name = orig_name[:-3]
     return FileResponse(
         path=str(serve_path),
         media_type=media,
-        filename=state.get("original_filename") or serve_path.name,
+        filename=orig_name,
     )
 
 
@@ -825,11 +1003,15 @@ async def get_job_mask(job_id: str, viewer: bool = False) -> FileResponse:
     mask_path = Path(state["mask_path"])
     if not mask_path.exists():
         raise HTTPException(status_code=404, detail="Predicted mask is not ready yet.")
-    serve_path = (
-        _ensure_canonical_ras_nifti(mask_path, mask_path.parent / "viewer_mask.nii.gz")
-        if viewer
-        else mask_path
-    )
+    if viewer:
+        serve_path = await asyncio.to_thread(
+            _ensure_canonical_ras_nifti,
+            mask_path,
+            mask_path.parent / "viewer_mask.nii.gz",
+            _get_job_lock(job_id),
+        )
+    else:
+        serve_path = mask_path
     return FileResponse(
         path=str(serve_path),
         media_type="application/gzip",

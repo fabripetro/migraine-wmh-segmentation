@@ -9,6 +9,8 @@
     currentScanName: "FLAIR.nii.gz",
     result: null,
     pollHandle: null,
+    pollGeneration: 0,
+    viewerLoadingJobId: null,
     timerHandle: null,
     jobStartMs: 0,
     overlayVisible: true,
@@ -35,6 +37,7 @@
     minVoxels: document.getElementById("min-voxels"),
     minVoxelsVal: document.getElementById("min-voxels-val"),
     skullStripToggle: document.getElementById("skull-strip-toggle"),
+    ttaToggle: document.getElementById("tta-toggle"),
     analyzeBtn: document.getElementById("analyze-btn"),
     analyzeBtnText: document.getElementById("analyze-btn-text"),
     jobStatusBox: document.getElementById("job-status-box"),
@@ -91,10 +94,11 @@
         backColor: [0.035, 0.035, 0.043, 1.0],
         crosshairColor: [0.024, 0.714, 0.831, 0.85],
         crosshairWidth: 0.7,
+        crosshairGap: 8,
         loadingText: "",
         isColorbar: false,
         dragAndDropEnabled: false,
-        show3Dcrosshair: false,
+        show3Dcrosshair: true,
         isRadiologicalConvention: false,
       });
       nv.onLocationChange = (loc) => {
@@ -253,14 +257,24 @@
   }
 
   function stopTimers() {
+    state.pollGeneration += 1;
     if (state.pollHandle) {
-      clearInterval(state.pollHandle);
+      clearTimeout(state.pollHandle);
       state.pollHandle = null;
     }
     if (state.timerHandle) {
       clearInterval(state.timerHandle);
       state.timerHandle = null;
     }
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function computeClientSummaryFromLesions(baseSummary, lesions) {
@@ -355,16 +369,21 @@
       const mmVec = [Number(targetMm[0]), Number(targetMm[1]), Number(targetMm[2])];
       if (!mmVec.every((v) => Number.isFinite(v))) return;
 
-      const baseFrac = state.nv.mm2frac(mmVec);
+      // Pass isForceSliceMM=true (3rd arg) so NiiVue inverts the true oblique matRAS affine
+      // rather than the unrotated frac2mmOrtho matrix when isSliceMM is false.
+      const baseFrac = state.nv.mm2frac(mmVec, 0, true);
       if (!baseFrac || baseFrac.length < 3 || !baseFrac.every((v) => Number.isFinite(Number(v)))) return;
 
-      const finalFrac = [
+      const finalFrac = new Float32Array([
         Math.min(1.0, Math.max(0.0, Number(baseFrac[0]))),
         Math.min(1.0, Math.max(0.0, Number(baseFrac[1]))),
         Math.min(1.0, Math.max(0.0, Number(baseFrac[2]))),
-      ];
+      ]);
 
       state.nv.scene.crosshairPos = finalFrac;
+      if (typeof state.nv.createOnLocationChange === "function") {
+        state.nv.createOnLocationChange();
+      }
       state.nv.drawScene();
       const [x, y, z] = mmVec.map((v) => v.toFixed(1));
       dom.crosshairReadout.textContent = `RAS: (${x}, ${y}, ${z}) mm`;
@@ -428,8 +447,23 @@
           await refreshMaskOverlay(jobId);
         }
       })
-      .catch((err) => {
+      .catch(async (err) => {
         showErrorAlert(err.message || "Failed syncing QC lesion filter.");
+        if (state.jobId === jobId && seq === state.qcSyncSeq) {
+          try {
+            const jobResp = await fetch(`/api/v1/jobs/${jobId}`);
+            if (jobResp.ok) {
+              const jobData = await jobResp.json();
+              if (jobData.result && state.jobId === jobId) {
+                state.result = jobData.result;
+                renderBiomarkers(jobData.result);
+                await refreshMaskOverlay(jobId);
+              }
+            }
+          } catch (_) {
+            // Keep existing alert visible if rollback fetch also fails
+          }
+        }
       })
       .finally(() => {
         state.qcPendingCount = Math.max(0, state.qcPendingCount - 1);
@@ -469,27 +503,28 @@
     }
 
     lesions.forEach((item) => {
+      const lesionId = Number(item.id);
       const isApproved = item.approved !== false;
       const displayCoords = item.centroid_ras_mm || item.centroid_mm;
       const [cx, cy, cz] = displayCoords.map((v) => Number(v).toFixed(2));
-      const loc = item.location || "DWMH";
-      const hemi = item.hemisphere || "Midline";
+      const loc = escapeHtml(item.location || "DWMH");
+      const hemi = escapeHtml(item.hemisphere || "Midline");
       const locBadge =
-        loc === "PWMH"
+        item.location === "PWMH"
           ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
           : "bg-zinc-800 text-zinc-300 border border-zinc-700";
 
       const tr = document.createElement("tr");
       tr.className = `lesion-row${isApproved ? "" : " lesion-row-excluded"}`;
-      tr.dataset.lesionId = String(item.id);
+      tr.dataset.lesionId = String(lesionId);
       tr.innerHTML = `
         <td class="px-3 py-2" data-qc-cell="1">
-          <input type="checkbox" class="qc-checkbox" ${isApproved ? "checked" : ""} aria-label="Include lesion #${item.id}" />
+          <input type="checkbox" class="qc-checkbox" ${isApproved ? "checked" : ""} aria-label="Include lesion #${lesionId}" />
         </td>
-        <td class="px-3 py-2 font-mono font-medium text-zinc-200">#${item.id}</td>
+        <td class="px-3 py-2 font-mono font-medium text-zinc-200">#${lesionId}</td>
         <td class="px-3 py-2"><span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${locBadge}">${loc}</span></td>
         <td class="px-3 py-2 font-mono text-zinc-300 text-[11px]">${hemi}</td>
-        <td class="px-3 py-2 font-mono text-zinc-400">${item.voxels}</td>
+        <td class="px-3 py-2 font-mono text-zinc-400">${Number(item.voxels)}</td>
         <td class="px-3 py-2 font-mono text-zinc-100">${Number(item.volume_mm3).toFixed(2)}</td>
         <td class="px-3 py-2 font-mono text-zinc-400">(${cx}, ${cy}, ${cz})</td>
         <td class="px-3 py-2 text-right">
@@ -499,7 +534,7 @@
 
       const checkbox = tr.querySelector(".qc-checkbox");
       checkbox.addEventListener("click", (e) => e.stopPropagation());
-      checkbox.addEventListener("change", (e) => handleQcToggle(item.id, e.target.checked, tr));
+      checkbox.addEventListener("change", (e) => handleQcToggle(lesionId, e.target.checked, tr));
 
       tr.addEventListener("click", () => focusLesion(item, tr));
       dom.lesionTableBody.appendChild(tr);
@@ -534,6 +569,8 @@
         },
       ]);
       state.volumesLoaded = true;
+      state.nv.opts.show3Dcrosshair = state.crosshairOn;
+      state.nv.opts.crosshairWidth = state.crosshairOn ? 0.7 : 0.0;
       const activeSliceBtn = document.querySelector(".slice-mode-btn.view-btn-active");
       if (activeSliceBtn) {
         const sliceMap = {
@@ -599,11 +636,14 @@
     }
   }
 
-  async function pollJob(jobId) {
+  async function pollJob(jobId, gen) {
+    if (gen !== state.pollGeneration) return;
     try {
       const resp = await fetch(`/api/v1/jobs/${jobId}`);
+      if (gen !== state.pollGeneration) return;
       if (!resp.ok) throw new Error(`Status check failed (HTTP ${resp.status})`);
       const data = await resp.json();
+      if (gen !== state.pollGeneration) return;
 
       setStatusUI(data.status, jobId, data.error);
 
@@ -620,8 +660,11 @@
         stopTimers();
         dom.analyzeBtn.disabled = false;
         dom.analyzeBtnText.textContent = "Run Segmentation";
+      } else if (gen === state.pollGeneration) {
+        state.pollHandle = setTimeout(() => pollJob(jobId, gen), 1000);
       }
     } catch (err) {
+      if (gen !== state.pollGeneration) return;
       stopTimers();
       setStatusUI("failed", jobId, err.message || "Polling error");
       dom.analyzeBtn.disabled = false;
@@ -645,19 +688,27 @@
       const activeCls = state.jobId === item.job_id ? " batch-item-active" : "";
       btn.className = `w-full text-left px-2 py-1.5 rounded border border-[#27272a] bg-[#111114] hover:bg-[#18181b] flex items-center justify-between gap-2 text-[11px] transition${activeCls}`;
 
-      const statusBadge =
-        item.status === "completed"
-          ? `<span class="font-mono text-[10px] text-emerald-400">${item.summary ? `${Number(item.summary.total_volume_ml).toFixed(2)} mL` : "OK"}</span>`
-          : item.status === "failed"
-          ? `<span class="font-mono text-[10px] text-rose-400">Failed</span>`
-          : item.status === "processing"
-          ? `<span class="font-mono text-[10px] text-[#22d3ee] animate-pulse">Running</span>`
-          : `<span class="font-mono text-[10px] text-zinc-500">Queued</span>`;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "font-mono text-zinc-200 truncate";
+      nameSpan.textContent = String(item.subject_id || "");
 
-      btn.innerHTML = `
-        <span class="font-mono text-zinc-200 truncate">${item.subject_id}</span>
-        ${statusBadge}
-      `;
+      const badgeSpan = document.createElement("span");
+      if (item.status === "completed") {
+        badgeSpan.className = "font-mono text-[10px] text-emerald-400 shrink-0";
+        badgeSpan.textContent = item.summary ? `${Number(item.summary.total_volume_ml).toFixed(2)} mL` : "OK";
+      } else if (item.status === "failed") {
+        badgeSpan.className = "font-mono text-[10px] text-rose-400 shrink-0";
+        badgeSpan.textContent = "Failed";
+      } else if (item.status === "processing") {
+        badgeSpan.className = "font-mono text-[10px] text-[#22d3ee] animate-pulse shrink-0";
+        badgeSpan.textContent = "Running";
+      } else {
+        badgeSpan.className = "font-mono text-[10px] text-zinc-500 shrink-0";
+        badgeSpan.textContent = "Queued";
+      }
+
+      btn.appendChild(nameSpan);
+      btn.appendChild(badgeSpan);
 
       if (item.status === "completed") {
         btn.addEventListener("click", async () => {
@@ -671,29 +722,45 @@
     });
   }
 
-  async function pollBatch(batchId) {
+  async function pollBatch(batchId, gen) {
+    if (gen !== state.pollGeneration) return;
     try {
       const resp = await fetch(`/api/v1/batch/${batchId}`);
+      if (gen !== state.pollGeneration) return;
       if (!resp.ok) throw new Error(`Batch poll failed (HTTP ${resp.status})`);
       const data = await resp.json();
+      if (gen !== state.pollGeneration) return;
       state.lastBatchData = data;
       renderBatchQueue(data);
 
-      // Auto-load the first completed subject into the 3D viewer if nothing is loaded yet
-      if (!state.volumesLoaded) {
+      // Auto-load the first completed subject into the 3D viewer if nothing is loaded or loading yet
+      if (!state.volumesLoaded && !state.viewerLoadingJobId) {
         const firstDone = (data.items || []).find((i) => i.status === "completed");
         if (firstDone) {
-          await inspectCompletedJob(firstDone.job_id, firstDone.filename);
-          renderBatchQueue(state.lastBatchData || data);
+          state.viewerLoadingJobId = firstDone.job_id;
+          try {
+            await inspectCompletedJob(firstDone.job_id, firstDone.filename);
+            if (gen === state.pollGeneration) {
+              renderBatchQueue(state.lastBatchData || data);
+            }
+          } finally {
+            if (state.viewerLoadingJobId === firstDone.job_id) {
+              state.viewerLoadingJobId = null;
+            }
+          }
         }
       }
 
+      if (gen !== state.pollGeneration) return;
       if (data.status === "completed" || data.status === "failed") {
         stopTimers();
         dom.analyzeBtn.disabled = false;
         dom.analyzeBtnText.textContent = "Run Cohort Batch";
+      } else {
+        state.pollHandle = setTimeout(() => pollBatch(batchId, gen), 1000);
       }
     } catch (err) {
+      if (gen !== state.pollGeneration) return;
       stopTimers();
       showErrorAlert(err.message || "Batch polling error.");
       dom.analyzeBtn.disabled = false;
@@ -709,15 +776,18 @@
     enableExports(false);
     state.result = null;
     state.volumesLoaded = false;
+    state.viewerLoadingJobId = null;
     state.lastBatchData = null;
 
     const formData = new FormData();
     formData.append("prob_threshold", dom.probThreshold.value);
     formData.append("min_lesion_voxels", dom.minVoxels.value);
     formData.append("skull_strip", dom.skullStripToggle.checked ? "true" : "false");
+    formData.append("tta", dom.ttaToggle && dom.ttaToggle.checked ? "true" : "false");
 
     dom.analyzeBtn.disabled = true;
     startTimers();
+    const gen = state.pollGeneration;
 
     if (state.isBatchMode) {
       dom.jobStatusBox.classList.add("hidden");
@@ -737,8 +807,7 @@
         state.lastBatchData = batchData;
         state.jobId = null;
         renderBatchQueue(batchData);
-        state.pollHandle = setInterval(() => pollBatch(batchData.batch_id), 1000);
-        await pollBatch(batchData.batch_id);
+        await pollBatch(batchData.batch_id, gen);
       } catch (err) {
         stopTimers();
         showErrorAlert(err.message);
@@ -768,8 +837,7 @@
       const queued = await resp.json();
       state.jobId = queued.job_id;
       setStatusUI(queued.status, queued.job_id);
-      state.pollHandle = setInterval(() => pollJob(queued.job_id), 1000);
-      await pollJob(queued.job_id);
+      await pollJob(queued.job_id, gen);
     } catch (err) {
       stopTimers();
       setStatusUI("failed", state.jobId, err.message);
@@ -810,8 +878,13 @@
       dom.toggleCrosshairBtn.textContent = state.crosshairOn ? "Crosshair: On" : "Crosshair: Off";
       dom.toggleCrosshairBtn.classList.toggle("toggle-btn-active", state.crosshairOn);
       if (state.nv && state.nvAttached) {
-        state.nv.opts.crosshairWidth = state.crosshairOn ? 0.7 : 0.0;
-        state.nv.drawScene();
+        state.nv.opts.show3Dcrosshair = state.crosshairOn;
+        if (typeof state.nv.setCrosshairWidth === "function") {
+          state.nv.setCrosshairWidth(state.crosshairOn ? 0.7 : 0.0);
+        } else {
+          state.nv.opts.crosshairWidth = state.crosshairOn ? 0.7 : 0.0;
+          state.nv.drawScene();
+        }
       }
     });
 
@@ -850,6 +923,7 @@
       if (e.target.files && e.target.files.length > 0) {
         selectFiles(e.target.files);
       }
+      e.target.value = "";
     });
     ["dragenter", "dragover"].forEach((evtName) => {
       dom.dropzone.addEventListener(evtName, (e) => {
@@ -873,16 +947,19 @@
 
     dom.analyzeBtn.addEventListener("click", submitAnalysis);
 
-    dom.dlMaskBtn.addEventListener("click", () => {
+    dom.dlMaskBtn.addEventListener("click", async () => {
+      if (state.qcPendingCount > 0) await state.qcFilterPromise;
       if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/mask?t=${Date.now()}`;
     });
-    dom.dlPdfBtn.addEventListener("click", () => {
+    dom.dlPdfBtn.addEventListener("click", async () => {
+      if (state.qcPendingCount > 0) await state.qcFilterPromise;
       if (state.jobId) window.location.href = `/api/v1/jobs/${state.jobId}/report.pdf?t=${Date.now()}`;
     });
     dom.dlCsvBtn.addEventListener("click", () => {
       if (state.batchId) window.location.href = `/api/v1/batch/${state.batchId}/export.csv?t=${Date.now()}`;
     });
-    dom.dlJsonBtn.addEventListener("click", () => {
+    dom.dlJsonBtn.addEventListener("click", async () => {
+      if (state.qcPendingCount > 0) await state.qcFilterPromise;
       if (!state.result) return;
       const blob = new Blob([JSON.stringify(state.result, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);

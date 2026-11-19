@@ -69,8 +69,7 @@ def find_subjects(
     def _match_by_glob() -> None:
         if not (image_glob and label_name):
             return
-        pattern = image_glob.lstrip("**/") if "**/" in image_glob else image_glob
-        iterator = search_root.rglob(pattern) if "**/" in image_glob else search_root.glob(pattern)
+        iterator = search_root.glob(image_glob)
         for image_path in sorted(iterator):
             for candidate_dir in (image_path.parent, image_path.parent.parent):
                 label_path = candidate_dir / label_name
@@ -235,7 +234,8 @@ class ClipNonZeroPercentiles:
             if bv.size > 100:
                 med = float(np.median(bv))
                 p99_bm = float(np.percentile(bv, 99))
-                bright_out = float(np.mean(vol3d[~bm] > med))
+                outside_bm = vol3d[~bm]
+                bright_out = float(np.mean(outside_bm > med)) if outside_bm.size > 0 else 0.0
                 p_lo, p_hi = np.percentile(nz, [self.lower, self.upper])
                 if med > 0 and (p99_bm / med) > 2.0 and bright_out > 0.04:
                     cap = float(np.percentile(nz, 92.0))
@@ -306,9 +306,10 @@ def get_train_transforms(cfg: dict) -> Compose:
 
     transforms, all_keys, modes = _deterministic_transforms(cfg, with_label=True)
     transforms += [
+        # Winsorize extreme scalp-fat tails on the full FOV before cropping so train/val/infer agree.
+        *_maybe_clip_transforms(cfg),
         # Crop the empty field of view around the head (computed on raw intensities > 0).
         CropForegroundd(keys=all_keys, source_key="image", margin=4, allow_smaller=True),
-        *_maybe_clip_transforms(cfg),
         NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
         # Guarantee every volume is at least one patch large.
         SpatialPadd(keys=all_keys, spatial_size=patch),

@@ -23,7 +23,7 @@ NeuroWMH bridges the gap between research models and a real neurology workstatio
 | Capability | What It Does |
 |---|---|
 | **Zero-Friction Hospital DICOM & NIfTI** | Accepts `.nii` / `.nii.gz`, raw **hospital PACS `.zip` archives**, and **multi-slice `.dcm`/`.dicom`/`.ima` uploads** via pure-Python [`src/dicom_utils.py`](src/dicom_utils.py) (optional `pydicom` acceleration) — auto-selects T2-FLAIR using DICOM tags & MR physics (`TI`, `TR`, `TE`), converts **LPS+ → RAS+**, and strips PHI headers. |
-| **Domain-Robust 3D Inference Engine** | 5-level residual 3D **UNet** (~4.8M params, MONAI) with sagittal-flip **TTA**, hybrid linear + nearest native-grid probability inversion, adaptive unstripped scalp-fat outlier taming, and thick-slice (`>= 2.5 mm³`) confident `~3 mm³` punctate lesion preservation. |
+| **Domain-Robust 3D Inference Engine** | 3D **SegResNet** (~18.8M params, MONAI; also supports residual 3D **UNet** & multi-model ensembles) with sagittal-flip **TTA**, hybrid linear + nearest native-grid probability inversion, adaptive unstripped scalp-fat outlier taming, and thick-slice (`>= 2.5 mm³`) confident `~3 mm³` punctate lesion preservation. |
 | **Quantitative Anatomical Biomarkers** | Exact voxel volumetry ($\|\det A_{3\times3}\|$), **Periventricular (`PWMH` ≤ 10 mm) vs. Deep (`DWMH` > 10 mm)** compartmentalization, brain-normalized WMH load (`%`), **Left/Right** laterality & Asymmetry Index (`AI`), and optional **HD-BET** / Otsu brain extraction. |
 | **Interactive WebGL2 PACS Studio** | **FastAPI** async queue + **NiiVue WebGL2** 3D/MPR viewer + **Human-in-the-Loop QC** (click to jump to any lesion, uncheck false positives to recompute biomarkers, `.nii.gz` masks, and `.pdf` reports live). |
 
@@ -120,7 +120,7 @@ The repository's training pipeline (`configs/config.yaml`, `src/dataset.py`, `sr
 
 1. **Included & Ready in `feat` / `main`**:
    * `clip_percentiles: [1.0, 99.5]` — non-zero winsorization prior to z-scoring to prevent bright scalp-fat tails from compressing brain contrast.
-   * `ignore_label_value: 2` — isolates WMH Challenge *"other pathology"* voxels inside a separate `ignore_mask`, masking them cleanly out of `DiceFocalLoss` (`lambda_focal: 2.0`) and `DiceMetric` without skewing patch sampling.
+   * `ignore_label_value: 2` — isolates WMH Challenge *"other pathology"* voxels inside a separate `ignore_mask`, masking them cleanly out of `DiceFocalLoss` (`lambda_focal: 1.0`) and `DiceMetric` without skewing patch sampling.
 2. **To Challenge MICCAI Top-3 Leaderboard (`~0.78–0.81 DSC` / `0.70+ Lesion F1`)**:
    * Retrain using [`notebooks/colab_training.ipynb`](notebooks/colab_training.ipynb) on full WMH Challenge data with **Strada B** config across both **`unet`** and **`segresnet`** (or 5-fold cross-validation) and average predicted probabilities.
    * Optionally extend training input to **2 channels (`T2-FLAIR + registered T1`)** where co-registered T1 is consistently available.

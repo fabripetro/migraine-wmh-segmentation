@@ -12,6 +12,7 @@ canonical **RAS+** orientation and stripped of patient-identifying header metada
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import struct
@@ -53,14 +54,13 @@ _COMPRESSED_TRANSFER_SYNTAXES = frozenset({
 
 _FLAIR_POSITIVE_TOKENS = (
     "flair",
-    "dark_fluid",
-    "dark-fluid",
+    "dark fluid",
+    "fluid att",
     "darkfluid",
-    "fluid_att",
     "tirm",
 )
 
-_NON_FLAIR_NEGATIVE_TOKENS = (
+_NON_FLAIR_NEGATIVE_TOKENS = frozenset({
     "localizer",
     "scout",
     "survey",
@@ -78,10 +78,9 @@ _NON_FLAIR_NEGATIVE_TOKENS = (
     "bravo",
     "fspgr",
     "spgr",
+    "3dt1",
+    "t1",
     "t1w",
-    "t1_",
-    "_t1",
-    "t1-",
     "bold",
     "fmri",
     "dti",
@@ -90,9 +89,8 @@ _NON_FLAIR_NEGATIVE_TOKENS = (
     "mask",
     "seg",
     "prob",
-    "screen_save",
     "secondary",
-)
+})
 
 
 @dataclass
@@ -283,6 +281,7 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
     pos = 132
 
     tags_needed = {
+        (0x0002, 0x0000),  # FileMetaInformationGroupLength
         (0x0002, 0x0010),  # TransferSyntaxUID
         (0x0008, 0x0008),  # ImageType
         (0x0008, 0x0060),  # Modality
@@ -307,6 +306,7 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
         (0x0028, 0x0030),  # PixelSpacing
         (0x0028, 0x0100),  # BitsAllocated
         (0x0028, 0x0101),  # BitsStored
+        (0x0028, 0x0102),  # HighBit
         (0x0028, 0x0103),  # PixelRepresentation
         (0x0028, 0x1052),  # RescaleIntercept
         (0x0028, 0x1053),  # RescaleSlope
@@ -315,17 +315,23 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
     extracted: dict[tuple[int, int], Any] = {}
     pixel_bytes: bytes | None = None
     transfer_syntax = "1.2.840.10008.1.2.1"
+    in_meta = True
+    meta_end_pos: int | None = None
 
     while pos + 8 <= n:
-        # Group 0002 File Meta Info is always Explicit VR Little Endian
-        if pos >= 132 and extracted.get((0x0002, 0x0010)):
+        # Group 0002 File Meta Info is always Explicit VR Little Endian; once exited, never re-enter.
+        if extracted.get((0x0002, 0x0010)):
             transfer_syntax = str(extracted[(0x0002, 0x0010)])
 
-        endian_peek = "<"
-        group_peek, _ = struct.unpack_from("<HH", buf, pos)
-        is_meta = group_peek == 0x0002
+        if in_meta:
+            if meta_end_pos is not None and pos >= meta_end_pos:
+                in_meta = False
+            else:
+                group_peek, _ = struct.unpack_from("<HH", buf, pos)
+                if group_peek != 0x0002:
+                    in_meta = False
 
-        if is_meta:
+        if in_meta:
             endian = "<"
             explicit = True
         else:
@@ -383,6 +389,8 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
         if tag in tags_needed:
             val_bytes = bytes(buf[pos : pos + length])
             extracted[tag] = _decode_tag_value(tag, vr_str, val_bytes, endian)
+            if tag == (0x0002, 0x0000) and isinstance(extracted[tag], int):
+                meta_end_pos = pos + length + int(extracted[tag])
 
         pos += length
 
@@ -402,23 +410,42 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
         return None  # Ignore RGB secondary-capture screenshots inside hospital archives
 
     bits_allocated = _safe_int(extracted.get((0x0028, 0x0100)), 16)
+    bits_stored = _safe_int(extracted.get((0x0028, 0x0101)), bits_allocated)
+    high_bit = _safe_int(extracted.get((0x0028, 0x0102)), bits_stored - 1)
     pixel_rep = _safe_int(extracted.get((0x0028, 0x0103)), 0)
     endian = ">" if transfer_syntax == "1.2.840.10008.1.2.2" else "<"
 
     if bits_allocated == 8:
+        itemsize = 1
         dtype = np.dtype("int8" if pixel_rep == 1 else "uint8")
     elif bits_allocated == 16:
+        itemsize = 2
         dtype = np.dtype(f"{endian}{'i2' if pixel_rep == 1 else 'u2'}")
     elif bits_allocated == 32:
+        itemsize = 4
         dtype = np.dtype(f"{endian}{'i4' if pixel_rep == 1 else 'u4'}")
     else:
         raise ValueError(f"Unsupported DICOM BitsAllocated={bits_allocated} in '{source_name}'.")
 
-    expected_bytes = rows * cols * dtype.itemsize
+    expected_bytes = rows * cols * itemsize
     if len(pixel_bytes) < expected_bytes:
         return None
 
-    arr = np.frombuffer(pixel_bytes[:expected_bytes], dtype=dtype).reshape((rows, cols)).astype(np.float32)
+    if 0 < bits_stored < bits_allocated:
+        u_dtype = np.dtype("uint8" if itemsize == 1 else f"{endian}u{itemsize}")
+        raw_u = np.frombuffer(pixel_bytes[:expected_bytes], dtype=u_dtype).reshape((rows, cols))
+        shift = max(0, high_bit + 1 - bits_stored)
+        mask = (1 << bits_stored) - 1
+        vals = (raw_u >> shift) & mask
+        if pixel_rep == 1:
+            sign_bit = 1 << (bits_stored - 1)
+            s_vals = vals.astype(np.int64)
+            s_vals = np.where((s_vals & sign_bit) != 0, s_vals - (1 << bits_stored), s_vals)
+            arr = s_vals.astype(np.float32)
+        else:
+            arr = vals.astype(np.float32)
+    else:
+        arr = np.frombuffer(pixel_bytes[:expected_bytes], dtype=dtype).reshape((rows, cols)).astype(np.float32)
     slope = _safe_float(extracted.get((0x0028, 0x1053)), 1.0) or 1.0
     intercept = _safe_float(extracted.get((0x0028, 0x1052)), 0.0) or 0.0
     if slope != 1.0 or intercept != 0.0:
@@ -459,13 +486,16 @@ def _parse_dicom_pure_python(raw: bytes, source_name: str) -> DicomSlice | None:
 
 def parse_dicom_slice(raw: bytes, source_name: str = "slice.dcm") -> DicomSlice | None:
     """Parse one DICOM slice from bytes, returning ``None`` for non-image objects."""
-    if not is_dicom_bytes(raw):
+    if len(raw) < 128 or raw[:2] == b"\x1f\x8b":
         return None
 
+    has_part10 = is_dicom_bytes(raw)
     if pydicom is not None:  # pragma: no cover - used when pydicom is installed
         try:
             ds = pydicom.dcmread(io.BytesIO(raw), force=True)
             if not hasattr(ds, "PixelData") or not hasattr(ds, "Rows") or not hasattr(ds, "Columns"):
+                return None
+            if not (hasattr(ds, "SOPClassUID") or hasattr(ds, "Modality")):
                 return None
             if int(getattr(ds, "SamplesPerPixel", 1)) != 1:
                 return None
@@ -515,6 +545,8 @@ def parse_dicom_slice(raw: bytes, source_name: str = "slice.dcm") -> DicomSlice 
             # Fall back to pure-Python parser if pydicom hits a quirk
             pass
 
+    if not has_part10:
+        return None
     return _parse_dicom_pure_python(raw, source_name=source_name)
 
 
@@ -531,6 +563,9 @@ def score_flair_series(series_slices: list[DicomSlice]) -> tuple[float, str]:
         rep.sequence_name,
         rep.image_type,
     ]).lower()
+    tok_list = [t for t in re.split(r"[^a-z0-9]+", meta_text) if t]
+    tokens = set(tok_list)
+    norm_text = " ".join(tok_list)
 
     score = 0.0
     reasons: list[str] = []
@@ -539,15 +574,20 @@ def score_flair_series(series_slices: list[DicomSlice]) -> tuple[float, str]:
         score -= 200.0
         reasons.append(f"non-MR({rep.modality})")
 
-    if any(tok in meta_text for tok in _FLAIR_POSITIVE_TOKENS):
+    if (
+        any("flair" in t for t in tokens)
+        or bool(tokens & {"tirm", "darkfluid"})
+        or "dark fluid" in norm_text
+        or "fluid att" in norm_text
+    ):
         score += 100.0
         reasons.append("FLAIR keyword match")
 
-    if any(tok in meta_text for tok in _NON_FLAIR_NEGATIVE_TOKENS):
+    if bool(tokens & _NON_FLAIR_NEGATIVE_TOKENS) or "screen save" in norm_text:
         score -= 100.0
         reasons.append("non-FLAIR sequence keyword")
 
-    if "derived" in meta_text:
+    if "derived" in tokens:
         score -= 15.0
         reasons.append("derived")
 
@@ -579,7 +619,7 @@ def score_flair_series(series_slices: list[DicomSlice]) -> tuple[float, str]:
         reasons.append(f"too few slices ({n_slices})")
 
     # Axial slightly preferred when both 2D axial and coronal/sagittal exist with same score
-    if "ax" in meta_text or "tra" in meta_text:
+    if tokens & {"ax", "axi", "axial", "tra", "trans", "transverse"}:
         score += 5.0
 
     # Minor tie-breaker for larger volumetric slice counts
@@ -701,13 +741,15 @@ def _nifti_to_gz_bytes(nii: nib.Nifti1Image) -> bytes:
 def convert_dicom_blobs_to_nifti(
     named_blobs: list[tuple[str, bytes]],
     archive_label: str = "dicom_scan",
+    *,
+    anonymize_ids: bool = True,
 ) -> list[ConvertedDicomSeries]:
     """Group DICOM blobs by patient/study, auto-select T2-FLAIR per study, and build RAS+ NIfTI."""
     parsed: list[DicomSlice] = []
     decode_errors: list[str] = []
 
     for name, raw in named_blobs:
-        if not is_dicom_bytes(raw):
+        if pydicom is None and not is_dicom_bytes(raw):
             continue
         try:
             slc = parse_dicom_slice(raw, source_name=name)
@@ -745,30 +787,36 @@ def convert_dicom_blobs_to_nifti(
             scored.append((sc, reason, s_uid, s_slices))
         scored.sort(key=lambda item: item[0], reverse=True)
 
-        chosen: tuple[float, str, str, list[DicomSlice]] | None = None
+        reconstructed: tuple[float, str, str, list[DicomSlice], nib.Nifti1Image, tuple[float, float, float]] | None = None
         last_err: Exception | None = None
-        for cand in scored:
-            if len(cand[3]) < 3:
+        for sc, reason, s_uid, s_slices in scored:
+            if len(s_slices) < 3:
                 continue
-            chosen = cand
-            break
+            try:
+                nii, zooms = slices_to_nifti(s_slices)
+                reconstructed = (sc, reason, s_uid, s_slices, nii, zooms)
+                break
+            except ValueError as exc:
+                last_err = exc
+                continue
 
-        if chosen is None:
+        if reconstructed is None:
+            if last_err is not None:
+                raise ValueError(f"Failed to reconstruct 3D volume from selected FLAIR series: {last_err}") from last_err
             raise ValueError(
                 "DICOM study does not contain any volumetric series with >= 3 slices."
             )
 
-        best_score, best_reason, best_uid, best_slices = chosen
-        try:
-            nii, zooms = slices_to_nifti(best_slices)
-        except ValueError as exc:
-            last_err = exc
-            raise ValueError(f"Failed to reconstruct 3D volume from selected FLAIR series: {last_err}") from exc
+        best_score, best_reason, best_uid, best_slices, nii, zooms = reconstructed
 
-        subj = _sanitize_subject_id(
-            patient_id if patient_id else (f"{base_fallback}_{idx:02d}" if multi_study else base_fallback),
-            fallback=f"{base_fallback}_{idx:02d}" if multi_study else base_fallback,
-        )
+        if anonymize_ids:
+            digest = hashlib.sha256(f"{patient_id}|{_study_uid}".encode("utf-8")).hexdigest()[:8]
+            subj = f"sub-{digest}"
+        else:
+            subj = _sanitize_subject_id(
+                patient_id if patient_id else (f"{base_fallback}_{idx:02d}" if multi_study else base_fallback),
+                fallback=f"{base_fallback}_{idx:02d}" if multi_study else base_fallback,
+            )
         nifti_bytes = _nifti_to_gz_bytes(nii)
         results.append(
             ConvertedDicomSeries(
@@ -787,10 +835,20 @@ def convert_dicom_blobs_to_nifti(
     return results
 
 
-def extract_flair_nifti_from_zip(zip_bytes: bytes, archive_name: str = "exam.zip") -> list[ConvertedDicomSeries]:
+def extract_flair_nifti_from_zip(
+    zip_bytes: bytes,
+    archive_name: str = "exam.zip",
+    *,
+    anonymize_ids: bool = True,
+    max_files: int = 4000,
+    max_total_uncompressed_bytes: int = 1024 * 1024 * 1024,
+    max_member_bytes: int = 128 * 1024 * 1024,
+) -> list[ConvertedDicomSeries]:
     """Read a hospital DICOM ``.zip`` archive and return converted T2-FLAIR 3D NIfTI volumes."""
     blobs: list[tuple[str, bytes]] = []
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        file_count = 0
+        total_uncompressed = 0
         for info in sorted(zf.infolist(), key=lambda x: x.filename):
             if info.is_dir():
                 continue
@@ -799,14 +857,34 @@ def extract_flair_nifti_from_zip(zip_bytes: bytes, archive_name: str = "exam.zip
                 continue
             if ".." in Path(member_name).parts:
                 continue
+            file_count += 1
+            if file_count > max_files:
+                raise ValueError(f"Archive '{archive_name}' exceeds maximum file limit ({max_files}).")
+            if info.file_size > max_member_bytes:
+                raise ValueError(
+                    f"Archive member '{member_name}' exceeds maximum size ({max_member_bytes} bytes)."
+                )
+            if total_uncompressed + info.file_size > max_total_uncompressed_bytes:
+                raise ValueError(
+                    f"Archive '{archive_name}' exceeds maximum uncompressed size ({max_total_uncompressed_bytes} bytes)."
+                )
             data = zf.read(info)
-            if is_dicom_bytes(data):
+            if len(data) > max_member_bytes:
+                raise ValueError(
+                    f"Archive member '{member_name}' exceeds maximum size ({max_member_bytes} bytes)."
+                )
+            total_uncompressed += len(data)
+            if total_uncompressed > max_total_uncompressed_bytes:
+                raise ValueError(
+                    f"Archive '{archive_name}' exceeds maximum uncompressed size ({max_total_uncompressed_bytes} bytes)."
+                )
+            if is_dicom_bytes(data) or (pydicom is not None and is_dicom_filename(member_name)):
                 blobs.append((member_name, data))
 
     if not blobs:
         raise ValueError(f"Archive '{archive_name}' contains neither valid NIfTI files nor DICOM Part 10 slices.")
 
-    return convert_dicom_blobs_to_nifti(blobs, archive_label=archive_name)
+    return convert_dicom_blobs_to_nifti(blobs, archive_label=archive_name, anonymize_ids=anonymize_ids)
 
 
 # ---------------------------------------------------------------------------

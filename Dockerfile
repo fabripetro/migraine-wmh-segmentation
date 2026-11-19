@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     MPLCONFIGDIR=/tmp/matplotlib \
     WMH_JOBS_DIR=/tmp/wmh_jobs \
-    WMH_CHECKPOINT_PATH=checkpoints/best_model.pth \
+    WMH_CHECKPOINT_PATH="" \
     WMH_DEVICE=auto \
     HD_BET_PARAMS_DIR=/root/.hd-bet
 
