@@ -1,0 +1,137 @@
+"""Unit & CPU integration tests for inference engine, unified WMHSegmenter, and evaluation metrics."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+
+from src.evaluate import compute_challenge_metrics
+from src.inference import WMHSegmenter, format_report
+from src.inference_engine import (
+    WMHInferenceEngine,
+    compute_morphological_brain_mask,
+    filter_wmh_clusters,
+    recompute_filtered_result,
+    validate_flair_volume,
+)
+from tests._helpers import make_synthetic_flair_nifti, make_tiny_checkpoint
+
+
+class InferenceAndEvalTests(unittest.TestCase):
+    def test_filter_wmh_clusters_monotonic_and_punctate(self) -> None:
+        prob = np.zeros((16, 16, 16), dtype=np.float32)
+        prob[2, 2, 2] = 0.48
+        prob[5, 5, 5] = 0.70
+        prob[8:10, 8, 8] = 0.47
+        prob[12:15, 12, 12] = 0.47
+        bm = np.ones_like(prob, dtype=bool)
+
+        masks = {
+            k: filter_wmh_clusters(prob, bm, prob_threshold=0.45, min_lesion_voxels=k, voxel_vol=3.0)
+            for k in (1, 2, 3, 4)
+        }
+        for k in (1, 2, 3):
+            self.assertTrue(np.all(masks[k] >= masks[k + 1]))
+        self.assertEqual(int(masks[3][2, 2, 2]), 0)
+        self.assertEqual(int(masks[3][5, 5, 5]), 1)
+
+    def test_morphological_brain_mask_orientation_agnostic(self) -> None:
+        shape = (40, 40, 40)
+        xx, yy, zz = np.ogrid[:40, :40, :40]
+        vol = ((((xx - 20) / 11.0) ** 2 + ((yy - 20) / 13.0) ** 2 + ((zz - 20) / 11.0) ** 2) <= 1.0).astype(np.float32) * 500.0
+        for zooms in ((1.0, 1.0, 3.0), (3.0, 1.0, 1.0), (1.0, 3.0, 1.0)):
+            mask = compute_morphological_brain_mask(vol, np.diag([*zooms, 1.0]))
+            self.assertEqual(mask.shape, shape)
+            self.assertTrue(np.any(mask))
+
+    def test_validate_flair_volume_and_challenge_metrics(self) -> None:
+        bin_mask = np.zeros((16, 16, 16), dtype=np.uint8)
+        bin_mask[4:8, 4:8, 4:8] = 1
+        with self.assertRaises(ValueError):
+            validate_flair_volume(nib.Nifti1Image(bin_mask, np.eye(4)))
+        with self.assertRaises(ValueError):
+            validate_flair_volume(nib.Nifti1Image(np.ones((16, 16), dtype=np.float32), np.eye(4)))
+        nan_vol = np.linspace(1.0, 100.0, 16 * 16 * 16, dtype=np.float32).reshape(16, 16, 16)
+        nan_vol[0, 0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            validate_flair_volume(nib.Nifti1Image(nan_vol, np.eye(4)))
+
+        gt_raw = np.zeros((12, 12, 12), dtype=np.uint8)
+        gt_raw[1:4, 1:4, 1:4] = 1
+        gt_raw[7:10, 7:10, 7:10] = 2  # other pathology
+        pred = np.zeros((12, 12, 12), dtype=np.uint8)
+        pred[1:4, 1:4, 1:4] = 1
+        pred[7:10, 7:10, 7:10] = 1
+        m = compute_challenge_metrics(gt_raw, pred, zooms=(1.0, 1.0, 1.0))
+        self.assertAlmostEqual(m["dsc"], 1.0, places=4)
+        self.assertEqual(m["lesion_f1"], 1.0)
+
+    def test_engine_ensemble_skull_strip_and_unified_segmenter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt1 = make_tiny_checkpoint(root / "ckpt1.pth", seed=1)
+            ckpt2 = make_tiny_checkpoint(root / "ckpt2.pth", seed=2)
+            scan = make_synthetic_flair_nifti(root / "subj" / "flair.nii.gz", oblique=True, lps=True)
+
+            engine = WMHInferenceEngine(checkpoint_path=[ckpt1, ckpt2], device="cpu")
+            mask_path = root / "out" / "mask.nii.gz"
+            labels_path = root / "out" / "labels.nii.gz"
+            prob_path = root / "out" / "prob.nii.gz"
+            res = engine.predict(
+                scan,
+                output_mask_path=mask_path,
+                output_labels_path=labels_path,
+                output_prob_path=prob_path,
+                prob_threshold=0.35,
+                min_lesion_voxels=1,
+                skull_strip=True,
+                tta=True,
+            )
+            self.assertTrue(mask_path.exists() and labels_path.exists() and prob_path.exists())
+            prov = res["provenance"]
+            self.assertTrue(prov["tta"])
+            self.assertTrue(prov["skull_strip"])
+            self.assertIn("ckpt1.pth", prov["checkpoint_path"])
+            self.assertIn("ckpt2.pth", prov["checkpoint_path"])
+            self.assertEqual(prov["model_architecture"], "ensemble(unet+unet)")
+
+            # Verify apply_brain_mask=True actually changes probabilities when outside noise exists
+            nii_orig = nib.load(str(scan))
+            noisy_arr = np.asarray(nii_orig.get_fdata(dtype=np.float32)).copy()
+            noisy_arr[:10, :10, :10] = 8000.0
+            noisy_scan = root / "noisy.nii.gz"
+            nib.save(nib.Nifti1Image(noisy_arr, nii_orig.affine), str(noisy_scan))
+            bm = np.ones(noisy_arr.shape, dtype=bool)
+            bm[:10, :10, :10] = False
+            p_unmasked = engine.predict_probability(noisy_scan, _validate=False, brain_mask=bm, apply_brain_mask=False)
+            p_masked = engine.predict_probability(noisy_scan, _validate=False, brain_mask=bm, apply_brain_mask=True)
+            self.assertGreater(float(np.max(np.abs(p_unmasked - p_masked))), 1e-4)
+
+            # Verify recompute_filtered_result updates summary & filtered mask
+            recomp_mask = root / "out" / "filtered_mask.nii.gz"
+            kept_ids = [res["lesions"][0]["id"]] if res["lesions"] else []
+            filtered = recompute_filtered_result(
+                res, approved_lesion_ids=kept_ids, labels_nii_path=labels_path, output_mask_path=recomp_mask
+            )
+            self.assertEqual(filtered["summary"]["lesion_count"], len(kept_ids))
+            self.assertTrue(filtered["provenance"]["qc_filtered"])
+
+            # Verify unified WMHSegmenter produces compatible output and saves artifacts
+            seg = WMHSegmenter(ckpt1, device="cpu")
+            seg_out = seg.predict(scan, output_dir=root / "cli_out", threshold=0.35, save_probability=True, tta=True)
+            self.assertIn("summary", seg_out["biomarkers"])
+            self.assertIn("provenance", seg_out["biomarkers"])
+            self.assertTrue(Path(seg_out["mask_path"]).exists())
+            self.assertTrue(Path(seg_out["prob_path"]).exists())
+            self.assertTrue(Path(seg_out["json_path"]).exists())
+            report_text = format_report(seg_out["biomarkers"])
+            self.assertIn("PWMH / DWMH", report_text)
+            self.assertIn("TTA / Skull-strip", report_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

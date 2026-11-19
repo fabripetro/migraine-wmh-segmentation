@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python dependencies (CPU PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          grep -vE '^HD-BET' requirements.txt > /tmp/ci-requirements.txt
+          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/ci-requirements.txt
+
+      - name: Python syntax, JS syntax, and Colab bundle sync checks
+        run: |
+          python - <<'EOF'
+          import ast, base64, io, json, pathlib, zipfile
+
+          for p in sorted(pathlib.Path(".").rglob("*.py")):
+              if any(part in p.parts for part in (".venv", "__pycache__", ".git")):
+                  continue
+              ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+          print("All Python files parsed cleanly.")
+
+          nb = json.loads(pathlib.Path("notebooks/colab_training.ipynb").read_text(encoding="utf-8"))
+          b64 = "".join(nb["cells"][6]["source"]).split('CODE_BUNDLE_B64 = """')[1].split('"""')[0]
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(b64))) as zf:
+              for name in zf.namelist():
+                  assert pathlib.Path(name).read_bytes() == zf.read(name), f"Colab bundle out of sync: {name}"
+              print(f"Colab bundle matches workspace ({len(zf.namelist())}/{len(zf.namelist())} files).")
+          EOF
+          node --check frontend/app.js
+
+      - name: Run unit & FastAPI integration test suite
+        env:
+          MPLCONFIGDIR: /tmp/matplotlib
+        run: python -m unittest discover -s tests -v
