@@ -8,14 +8,23 @@
 
 **End-to-end 3D deep learning workstation for White Matter Hyperintensity (WMH) segmentation on T2-FLAIR brain MRI — featuring direct hospital DICOM ingestion, WebGL2 multiplanar visualization, Human-in-the-Loop QC, and automated PDF reporting.**
 
-> **About This Project:** This is a **just-for-fun personal side project** built **100% end-to-end with [Google Antigravity](https://antigravity.google/) AI coding agents** — born purely out of curiosity and the fun of pushing AI agents to build a complete 3D medical imaging workstation from scratch (3D segmentation architecture, DICOM LPS+ ↔ NIfTI RAS+ geometry, FastAPI async workers, WebGL2 PACS viewer, and multi-scanner validation).
-
 > **Clinician / End-User Guide:** Looking for a non-technical step-by-step walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
-
-
 
 https://github.com/user-attachments/assets/702d97de-d19b-43e2-931d-1d9b1c7382d9
 
+---
+
+## Project Background
+
+NeuroWMH is an independent experimental project developed purely for fun and as a hands-on exploration of AI-assisted software engineering using **[Google Antigravity](https://antigravity.google/)**.
+
+The project was built as a personal learning initiative, driven by curiosity about medical imaging, deep learning, and automated neuroimaging workflows.
+
+I do not have a professional background in neurology, neurosurgery, or medical imaging. The goal was not to develop a clinically validated diagnostic tool, but to explore how modern AI-assisted development environments can help transform an idea into a structured, functional software application.
+
+AI-assisted development was used throughout the entire engineering process, including architecture exploration, implementation, debugging, and documentation.
+
+This project is intended for educational and research exploration only. It is not a medical device and its outputs must not be used for clinical diagnosis or treatment decisions.
 
 ---
 
