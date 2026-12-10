@@ -10,10 +10,9 @@
 
 > **About This Project:** This is a **just-for-fun personal side project** built **100% end-to-end with [Google Antigravity](https://antigravity.google/) AI coding agents** — born purely out of curiosity and the fun of pushing AI agents to build a complete 3D medical imaging workstation from scratch (3D segmentation architecture, DICOM LPS+ ↔ NIfTI RAS+ geometry, FastAPI async workers, WebGL2 PACS viewer, and multi-scanner validation).
 
-https://github.com/user-attachments/assets/37552d36-7046-4ca6-8f14-db80fdb7c371
-
 > **Clinician / End-User Guide:** Looking for a non-technical step-by-step walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
+https://github.com/user-attachments/assets/37552d36-7046-4ca6-8f14-db80fdb7c371
 ---
 
 ## Why NeuroWMH?
