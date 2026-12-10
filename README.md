@@ -12,7 +12,11 @@
 
 > **Clinician / End-User Guide:** Looking for a non-technical step-by-step walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
-https://github.com/user-attachments/assets/37552d36-7046-4ca6-8f14-db80fdb7c371
+
+
+https://github.com/user-attachments/assets/702d97de-d19b-43e2-931d-1d9b1c7382d9
+
+
 ---
 
 ## Why NeuroWMH?
