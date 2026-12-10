@@ -8,7 +8,7 @@
 
 **End-to-end 3D deep learning workstation for White Matter Hyperintensity (WMH) segmentation on T2-FLAIR brain MRI — featuring direct hospital DICOM ingestion, WebGL2 multiplanar visualization, Human-in-the-Loop QC, and automated PDF reporting.**
 
-> **About This Project:** This is a **personal portfolio & medical AI research project** created end-to-end with **AI coding agents ([Google Antigravity](https://antigravity.google/))** — covering 3D medical segmentation architecture, DICOM LPS+ ↔ NIfTI RAS+ coordinate geometry, FastAPI asynchronous workers, WebGL2 PACS visualization, and multi-scanner clinical validation.
+> **About This Project:** This is a **just-for-fun personal side project** built **100% end-to-end with [Google Antigravity](https://antigravity.google/) AI coding agents** — born purely out of curiosity and the fun of pushing AI agents to build a complete 3D medical imaging workstation from scratch (3D segmentation architecture, DICOM LPS+ ↔ NIfTI RAS+ geometry, FastAPI async workers, WebGL2 PACS viewer, and multi-scanner validation).
 
 > **Clinician / End-User Guide:** Looking for a non-technical step-by-step walkthrough on uploading hospital DICOMs, navigating 3D slices, rejecting artifacts, and downloading PDF reports? Read **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
@@ -318,5 +318,5 @@ Returned payload excerpt:
 ---
 
 ### License & References
-* **Built by Fabrizio with [Google Antigravity](https://antigravity.google/) AI Agents** · Licensed under the **[MIT License](LICENSE)**.
+* **Built purely for fun by Fabrizio — 100% with [Google Antigravity](https://antigravity.google/) AI Agents** · Licensed under the **[MIT License](LICENSE)**.
 * Kruit MC et al., *Migraine as a risk factor for subclinical brain lesions*, JAMA 2004 (CAMERA) · Bashir A et al., *Neurology* 2013 · Kuijf HJ et al., *IEEE TMI* 2019 (WMH Challenge) · Cardoso MJ et al., *MONAI* 2022 · Lin TY et al., *Focal Loss*, ICCV 2017.
