@@ -47,6 +47,9 @@
     jobStatusPill: document.getElementById("job-status-pill"),
     jobIdLabel: document.getElementById("job-id-label"),
     jobTimer: document.getElementById("job-timer"),
+    pipelineProgressBar: document.getElementById("pipeline-progress-bar"),
+    pipelineSteps: document.querySelectorAll("#pipeline-steps .pipeline-step"),
+    pipelineStageText: document.getElementById("pipeline-stage-text"),
     jobErrorMsg: document.getElementById("job-error-msg"),
     batchQueueBox: document.getElementById("batch-queue-box"),
     batchProgressText: document.getElementById("batch-progress-text"),
@@ -89,7 +92,7 @@
 
   function initNiiVueInstance() {
     if (!window.niivue || !window.niivue.Niivue) {
-      dom.crosshairReadout.textContent = "WebGL viewer unavailable (CDN offline)";
+      dom.crosshairReadout.textContent = "WebGL viewer unavailable";
       return;
     }
     try {
@@ -192,6 +195,42 @@
     return lower.endsWith(".dcm") || lower.endsWith(".dicom") || lower.endsWith(".ima") || !lower.includes(".");
   }
 
+  function getAnalyzeButtonLabel(files = state.selectedFiles) {
+    if (!files || !files.length) return "Run Segmentation";
+    if (files.length === 1) {
+      return files[0].name.toLowerCase().endsWith(".zip")
+        ? "Run Archive Analysis"
+        : "Run Segmentation";
+    }
+    if (files.every(isDicomSliceFile)) return "Analyze DICOM Series";
+    return `Run Batch (${files.length} files)`;
+  }
+
+  function resetResultsUI() {
+    state.jobId = null;
+    state.result = null;
+    syncJobUrl(null);
+    enableExports(false);
+    dom.jobStatusBox.classList.add("hidden");
+    dom.batchQueueBox.classList.add("hidden");
+    dom.metricCount.textContent = "—";
+    dom.metricVolMm3.textContent = "— mm³";
+    dom.metricVolMl.textContent = "— mL";
+    dom.metricNormPct.textContent = "Norm: — · Brain: —";
+    dom.metricMeanVol.textContent = "Mean: —";
+    dom.metricMaxVol.textContent = "— mm³";
+    dom.metricCompartmentSplit.textContent = "PWMH: — · DWMH: —";
+    dom.metricLateralitySplit.textContent = "L: — · R: — · AI: —";
+    dom.metricTime.textContent = "—";
+    dom.metricSpacing.textContent = "Grid: —";
+    dom.metricBurden.className =
+      "inline-flex items-center px-2 py-0.5 rounded text-xs font-mono font-semibold bg-[#18181b] border border-[#27272a] text-zinc-400";
+    dom.metricBurden.textContent = "—";
+    dom.inventorySubtitle.textContent = "Awaiting analysis";
+    dom.lesionTableBody.innerHTML = `<tr><td colspan="8" class="px-3.5 py-5 text-center text-zinc-500 text-xs">No segmentation results loaded yet.</td></tr>`;
+    setInventoryExpanded(false);
+  }
+
   function selectFiles(fileList) {
     const files = Array.from(fileList || []).filter(isSupportedUpload);
     if (!files.length) {
@@ -213,23 +252,21 @@
       const f = files[0];
       const sizeMb = (f.size / (1024 * 1024)).toFixed(2);
       dom.selectedFileLabel.textContent = `${f.name} (${sizeMb} MB)`;
-      dom.analyzeBtnText.textContent = f.name.toLowerCase().endsWith(".zip")
-        ? "Run Archive Analysis"
-        : "Run Segmentation";
     } else if (files.every(isDicomSliceFile)) {
       dom.selectedFileLabel.textContent = `${files.length} DICOM slices selected`;
-      dom.analyzeBtnText.textContent = "Analyze DICOM Series";
     } else {
       dom.selectedFileLabel.textContent = `${files.length} files queued for batch`;
-      dom.analyzeBtnText.textContent = `Run Batch (${files.length} files)`;
     }
+    dom.analyzeBtnText.textContent = getAnalyzeButtonLabel(files);
     dom.selectedFileLabel.classList.remove("hidden");
     dom.analyzeBtn.disabled = false;
   }
 
   async function loadDemoScan() {
     try {
+      stopTimers();
       showErrorAlert(null);
+      resetResultsUI();
       if (dom.emptyDemoBtn) dom.emptyDemoBtn.disabled = true;
       if (dom.emptyDemoBtnText) dom.emptyDemoBtnText.textContent = "Loading...";
       if (dom.sidebarDemoBtn) {
@@ -293,7 +330,55 @@
     }
   }
 
-  function setStatusUI(status, jobId, errorText = null) {
+  const PIPELINE_STAGE_ORDER = ["ingestion", "brain_mask", "inference", "morphometry", "report"];
+
+  function renderPipelineProgress(status, stageInfo = null) {
+    const stage = stageInfo?.stage || (status === "completed" ? "completed" : status === "failed" ? "failed" : "queued");
+    const label =
+      stageInfo?.stage_label ||
+      (status === "completed"
+        ? "Analysis complete"
+        : status === "failed"
+          ? "Analysis failed"
+          : status === "processing"
+            ? "Running 3D WMH segmentation pipeline..."
+            : "Queued for 3D segmentation");
+    const pct =
+      typeof stageInfo?.progress_pct === "number"
+        ? stageInfo.progress_pct
+        : status === "completed"
+          ? 100
+          : status === "processing"
+            ? 20
+            : status === "queued"
+              ? 5
+              : 0;
+
+    if (dom.pipelineProgressBar) {
+      dom.pipelineProgressBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    }
+    if (dom.pipelineStageText) {
+      dom.pipelineStageText.textContent = label;
+      dom.pipelineStageText.classList.remove("hidden");
+    }
+    if (dom.pipelineSteps && dom.pipelineSteps.length) {
+      const activeIdx = PIPELINE_STAGE_ORDER.indexOf(stage);
+      dom.pipelineSteps.forEach((el, idx) => {
+        el.classList.remove("is-done", "is-active", "is-failed");
+        if (status === "completed") {
+          el.classList.add("is-done");
+        } else if (status === "failed") {
+          if (activeIdx >= 0 && idx < activeIdx) el.classList.add("is-done");
+          else if (idx === Math.max(0, activeIdx)) el.classList.add("is-failed");
+        } else if (activeIdx >= 0) {
+          if (idx < activeIdx) el.classList.add("is-done");
+          else if (idx === activeIdx) el.classList.add("is-active");
+        }
+      });
+    }
+  }
+
+  function setStatusUI(status, jobId, errorText = null, stageInfo = null) {
     dom.jobStatusBox.classList.remove("hidden");
     dom.jobIdLabel.textContent = `Job ${jobId ? jobId.slice(0, 8) : "—"}`;
 
@@ -305,6 +390,8 @@
     };
     dom.jobStatusPill.className = `px-1.5 py-0.5 rounded font-mono uppercase text-[10px] ${badgeClasses[status] || "bg-[#18181b] text-zinc-300"}`;
     dom.jobStatusPill.textContent = status;
+
+    renderPipelineProgress(status, stageInfo);
 
     if (errorText) {
       dom.jobErrorMsg.textContent = errorText;
@@ -718,13 +805,14 @@
       if (!resp.ok) throw new Error(`Failed loading job (HTTP ${resp.status})`);
       const data = await resp.json();
       if (data.status === "completed") {
-        await inspectCompletedJob(jobId);
+        await inspectCompletedJob(jobId, data.original_filename || null);
       } else if (data.status === "failed") {
         state.jobId = jobId;
-        setStatusUI("failed", jobId, data.error || "Job failed.");
+        setStatusUI("failed", jobId, data.error || "Job failed.", data);
       } else {
         state.jobId = jobId;
-        setStatusUI(data.status, jobId);
+        state.currentScanName = data.original_filename || `${jobId.slice(0, 8)}.nii.gz`;
+        setStatusUI(data.status, jobId, null, data);
         startTimers();
         await pollJob(jobId, state.pollGeneration);
       }
@@ -743,9 +831,9 @@
       }
       state.jobId = jobId;
       syncJobUrl(jobId);
-      state.currentScanName = displayName || `${jobId.slice(0, 8)}.nii.gz`;
+      state.currentScanName = displayName || data.original_filename || `${jobId.slice(0, 8)}.nii.gz`;
       state.result = data.result;
-      setStatusUI("completed", jobId, null);
+      setStatusUI("completed", jobId, null, data);
       enableExports(true);
       renderBiomarkers(data.result);
       setInventoryExpanded(Boolean(data.result?.lesions?.length));
@@ -764,13 +852,14 @@
       const data = await resp.json();
       if (gen !== state.pollGeneration) return;
 
-      setStatusUI(data.status, jobId, data.error);
+      setStatusUI(data.status, jobId, data.error, data);
 
       if (data.status === "completed") {
         stopTimers();
         state.result = data.result;
+        if (data.original_filename) state.currentScanName = data.original_filename;
         dom.analyzeBtn.disabled = false;
-        dom.analyzeBtnText.textContent = "Run Segmentation";
+        dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
         enableExports(true);
         renderBiomarkers(data.result);
         setInventoryExpanded(Boolean(data.result?.lesions?.length));
@@ -778,16 +867,16 @@
       } else if (data.status === "failed") {
         stopTimers();
         dom.analyzeBtn.disabled = false;
-        dom.analyzeBtnText.textContent = "Run Segmentation";
+        dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
       } else if (gen === state.pollGeneration) {
-        state.pollHandle = setTimeout(() => pollJob(jobId, gen), 1000);
+        state.pollHandle = setTimeout(() => pollJob(jobId, gen), 800);
       }
     } catch (err) {
       if (gen !== state.pollGeneration) return;
       stopTimers();
       setStatusUI("failed", jobId, err.message || "Polling error");
       dom.analyzeBtn.disabled = false;
-      dom.analyzeBtnText.textContent = "Run Segmentation";
+      dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
     }
   }
 
@@ -874,7 +963,7 @@
       if (data.status === "completed" || data.status === "failed") {
         stopTimers();
         dom.analyzeBtn.disabled = false;
-        dom.analyzeBtnText.textContent = "Run Cohort Batch";
+        dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
       } else {
         state.pollHandle = setTimeout(() => pollBatch(batchId, gen), 1000);
       }
@@ -883,7 +972,7 @@
       stopTimers();
       showErrorAlert(err.message || "Batch polling error.");
       dom.analyzeBtn.disabled = false;
-      dom.analyzeBtnText.textContent = "Run Cohort Batch";
+      dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
     }
   }
 
@@ -932,7 +1021,7 @@
         stopTimers();
         showErrorAlert(err.message);
         dom.analyzeBtn.disabled = false;
-        dom.analyzeBtnText.textContent = "Run Cohort Batch";
+        dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
       }
       return;
     }
@@ -963,7 +1052,7 @@
       stopTimers();
       setStatusUI("failed", state.jobId, err.message);
       dom.analyzeBtn.disabled = false;
-      dom.analyzeBtnText.textContent = "Run Segmentation";
+      dom.analyzeBtnText.textContent = getAnalyzeButtonLabel();
     }
   }
 

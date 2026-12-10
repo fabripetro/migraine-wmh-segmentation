@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -764,20 +765,29 @@ class WMHInferenceEngine:
         self,
         input_path: str | Path,
         output_mask_path: str | Path | None = None,
-        prob_threshold: float = 0.5,
+        prob_threshold: float = 0.45,
         min_lesion_voxels: int = 3,
         skull_strip: bool = False,
         output_labels_path: str | Path | None = None,
         output_brain_mask_path: str | Path | None = None,
         tta: bool | None = None,
         output_prob_path: str | Path | None = None,
+        progress_callback: Callable[[str, str, int], None] | None = None,
     ) -> dict[str, Any]:
         """Run 3D WMH segmentation, save masks, and return quantitative & anatomical biomarkers."""
+        def _notify(stage: str, label: str, pct: int) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(stage, label, pct)
+                except Exception:
+                    logger.debug("Progress callback error ignored", exc_info=True)
+
         t0 = time.perf_counter()
         in_path = Path(input_path)
         if not in_path.exists():
             raise FileNotFoundError(f"Input NIfTI file not found: {in_path}")
 
+        _notify("ingestion", "Validating T2-FLAIR volume & affine geometry", 12)
         nii = nib.load(str(in_path))
         validate_flair_volume(nii)
         affine = np.asarray(nii.affine, dtype=np.float64)
@@ -787,6 +797,11 @@ class WMHInferenceEngine:
             raw_vol = np.squeeze(raw_vol)[..., 0] if np.squeeze(raw_vol).ndim > 3 else np.squeeze(raw_vol)
 
         # 1. Brain Extraction & Brain Parenchymal Volume
+        _notify(
+            "brain_mask",
+            "Skull-stripping (HD-BET)" if skull_strip else "Computing intracranial brain mask",
+            25,
+        )
         brain_mask, strip_method = extract_brain_mask(
             nii=nii,
             input_path=in_path,
@@ -801,6 +816,11 @@ class WMHInferenceEngine:
         # 2. Sliding-window inference on native volume (matching training intensity normalization)
         icfg = self.cfg["inference"]
         use_tta = bool(icfg.get("tta", False)) if tta is None else bool(tta)
+        _notify(
+            "inference",
+            "RAS+ 1 mm resampling & 3D sliding-window inference" + (" (TTA)" if use_tta else ""),
+            52,
+        )
         prob = self.predict_probability(
             in_path,
             _validate=False,
@@ -815,6 +835,7 @@ class WMHInferenceEngine:
             )
 
         # 3. Thresholding & Physical-Volume-Aware 3D Connected Components
+        _notify("morphometry", "Connected-component morphometry & PWMH/DWMH 10 mm classification", 80)
         connectivity = int(icfg.get("connectivity", 26))
         cleaned = filter_wmh_clusters(
             prob=prob,

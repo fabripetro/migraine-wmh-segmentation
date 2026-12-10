@@ -87,10 +87,14 @@ class AnalyzeQueueResponse(BaseModel):
 
 
 class JobStatusResponse(BaseModel):
-    """Asynchronous job state and optional prediction payload."""
+    """Asynchronous job state, pipeline progress, and optional prediction payload."""
 
     job_id: str
     status: Literal["queued", "processing", "completed", "failed"]
+    stage: str | None = None
+    stage_label: str | None = None
+    progress_pct: int | None = None
+    original_filename: str | None = None
     error: str | None = None
     result: PredictionResult | None = None
 

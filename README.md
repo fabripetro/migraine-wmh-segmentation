@@ -4,7 +4,7 @@
 [![PyTorch + MONAI](https://img.shields.io/badge/PyTorch-%26%20MONAI-EE4C2C?logo=pytorch&logoColor=white)](https://monai.io/)
 [![FastAPI + NiiVue WebGL2](https://img.shields.io/badge/FastAPI-WebGL2%20MPR-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Google Antigravity](https://img.shields.io/badge/Built%20with-Google%20Antigravity%20AI-06b6d4)](#-neurowmh--automated-3d-migraine-wmh-segmentation)
-[![License: MIT](https://img.shields.io/badge/License-MIT-zinc)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-zinc)](LICENSE)
 
 **End-to-end 3D deep learning workstation for White Matter Hyperintensity (WMH) segmentation on T2-FLAIR brain MRI — featuring direct hospital DICOM ingestion, WebGL2 multiplanar visualization, Human-in-the-Loop QC, and automated PDF reporting.**
 
@@ -18,7 +18,7 @@
 
 Migraine — especially **migraine with aura** — is associated with a higher burden of small, punctate **deep white matter hyperintensities (`DWMH`)** ([Kruit et al., *JAMA* 2004](https://pubmed.ncbi.nlm.nih.gov/14747499/); [Bashir et al., *Neurology* 2013](https://pubmed.ncbi.nlm.nih.gov/23986296/)). Manual slice-by-slice counting is slow and operator-dependent, while raw WMH lesions occupy under **0.1%** of brain voxels.
 
-NeuroWMH bridges the gap between research models and a real neurology workstation:
+While existing academic WMH segmentation tools (such as **DeepWMH** or **MARS-WMH**) are primarily **CLI-only** research pipelines focused on offline batch scripting, **NeuroWMH** is built as a **complete, 100% offline, T2-FLAIR-only, interactive WebGL2 workstation** — combining direct hospital DICOM ingestion, live step-by-step pipeline transparency, **human-in-the-loop lesion QC**, BIDS-ready **batch CSV export**, and automated **multiplanar PDF reporting** in a single turnkey deployment:
 
 | Capability | What It Does |
 |---|---|
@@ -57,15 +57,27 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126
 pip install -r requirements.txt
 ```
 
-### 2. Launch the Web Workstation
-Place trained weights at `checkpoints/best_model_segresnet.pth` (or `checkpoints/best_model.pth`, or set `WMH_CHECKPOINT_PATH`):
+### 2. Download Pre-Trained Weights (1 Command)
+Download and verify the default 3D **SegResNet** (`18.8M` params) checkpoint into `checkpoints/best_model_segresnet.pth`:
+```bash
+python src/download_weights.py
+# Or verify an already-present local checkpoint:
+python src/download_weights.py --verify-only
+```
+| Artifact | Default Path | SHA-256 Checksum |
+|---|---|---|
+| `best_model_segresnet.pth` | `checkpoints/best_model_segresnet.pth` | `b65b04b63def7dd93d39911d43aa15521a382cc83d3e4d5e71e6848722e806e4` |
+
+*(You can also point to any custom checkpoint via `WMH_CHECKPOINT_PATH=/path/to/model.pth` or `checkpoints/best_model.pth`.)*
+
+### 3. Launch the Web Workstation
 ```bash
 source .venv/bin/activate
 uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 Open **`http://127.0.0.1:8000`** in your browser — or follow **[`USER_GUIDE.md`](USER_GUIDE.md)**.
 
-### 3. Docker Deployment (Production CPU Container)
+### 4. Docker Deployment (Production CPU Container)
 ```bash
 docker compose up --build       # mounts ./checkpoints read-only, exposes port 8000
 curl http://localhost:8000/api/v1/health
@@ -175,6 +187,7 @@ migraine-wmh-segmentation/
 │   └── vendor/                 # Offline assets: NiiVue, compiled Tailwind CSS, Inter / JetBrains Mono fonts
 ├── src/
 │   ├── dicom_utils.py          # Pure-Python DICOM Part 10 parser/writer, auto-FLAIR, LPS+→RAS+
+│   ├── download_weights.py     # 1-command checkpoint downloader & SHA-256 verifier
 │   ├── inference_engine.py     # Standalone WMHInferenceEngine (TTA, HD-BET fallback, cc3d, biomarkers)
 │   ├── dataset.py              # MONAI transforms, percentile clipping, ignore_mask, loaders
 │   ├── model.py                # 3D UNet / SegResNet builder
@@ -206,6 +219,7 @@ migraine-wmh-segmentation/
 |---|---|---|
 | `GET` | `/` | Serves the NiiVue WebGL2 SPA (`frontend/index.html`) |
 | `GET` | `/api/v1/health` | Returns `{"status": "ok", "device": str, "model_loaded": bool}` |
+| `GET` | `/api/v1/demo-scan` | Serves a lightweight synthetic 3D FLAIR phantom (`.nii.gz`) for 1-click evaluation |
 | `POST` | `/api/v1/analyze` | Single-exam upload (`.nii`, `.nii.gz`, or single-study DICOM `.zip`) → `job_id` |
 | `GET` | `/api/v1/jobs/{job_id}` | Polls job state (`queued` \| `processing` \| `completed` \| `failed`) & biomarker JSON |
 | `POST` | `/api/v1/jobs/{job_id}/filter` | Human-in-the-Loop QC: filter approved lesion IDs & regenerate mask + PDF |
@@ -264,9 +278,9 @@ Returned payload excerpt:
     }
   ],
   "provenance": {
-    "checkpoint_path": "best_model.pth",
-    "model_architecture": "unet",
-    "prob_threshold": 0.5,
+    "checkpoint_path": "best_model_segresnet.pth",
+    "model_architecture": "segresnet",
+    "prob_threshold": 0.45,
     "min_lesion_voxels": 3,
     "qc_filtered": false
   }
@@ -292,8 +306,9 @@ Returned payload excerpt:
 
 ---
 
-## Limitations & Disclaimer
+## Intended Use, Domain Scope & Limitations
 
+* **Intended Use & Domain Scope**: The baseline checkpoint (`best_model_segresnet.pth`) is trained and evaluated on the multi-scanner **MICCAI 2017 WMH Segmentation Challenge** cohort (a mixed vascular and aging population across 5 scanners). NeuroWMH is designed to accelerate standardized quantitative WMH data collection, lesion compartmentalization (`PWMH`/`DWMH`), and semi-automated human-in-the-loop review in **migraine and cerebrovascular research** — for dedicated migraine cohorts dominated by tiny punctate `DWMH`, see the calibration checklist in [`USER_GUIDE.md`](USER_GUIDE.md#4-recommended-research-pilot-protocol).
 * **Compressed DICOM pixel syntaxes**: The zero-dependency pure-Python DICOM reader natively parses uncompressed Part 10 Little/Big-Endian exams; JPEG Lossless or RLE exports require installing `pydicom` with pixel decoders (`pylibjpeg` / `gdcm`) or re-exporting uncompressed DICOM / `.nii.gz`.
 * **Single-modality model**: Current weights perform T2-FLAIR-only inference (for maximum clinical simplicity without T1 registration).
 
@@ -302,6 +317,6 @@ Returned payload excerpt:
 
 ---
 
-### References & Attribution
-* **Built by Fabrizio with [Google Antigravity](https://antigravity.google/) AI Agents** · Licensed under **MIT**.
+### License & References
+* **Built by Fabrizio with [Google Antigravity](https://antigravity.google/) AI Agents** · Licensed under the **[MIT License](LICENSE)**.
 * Kruit MC et al., *Migraine as a risk factor for subclinical brain lesions*, JAMA 2004 (CAMERA) · Bashir A et al., *Neurology* 2013 · Kuijf HJ et al., *IEEE TMI* 2019 (WMH Challenge) · Cardoso MJ et al., *MONAI* 2022 · Lin TY et al., *Focal Loss*, ICCV 2017.

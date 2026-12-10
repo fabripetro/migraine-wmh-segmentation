@@ -251,7 +251,7 @@ def generate_pdf_report(
     # ---- Metadata Bar -------------------------------------------------------
     spacing_str = " × ".join(f"{v:.2f}" for v in summary["voxel_spacing_mm"]) + " mm"
     orig_name = str(params.get("filename") or Path(input_path).name)
-    prob_thr = provenance.get("prob_threshold", params.get("prob_threshold", 0.5))
+    prob_thr = provenance.get("prob_threshold", params.get("prob_threshold", 0.45))
     min_vox = provenance.get("min_lesion_voxels", params.get("min_lesion_voxels", 3))
     strip_flag = bool(summary.get("skull_strip", params.get("skull_strip", False)))
     strip_method = str(summary.get("skull_strip_method", "morphological"))

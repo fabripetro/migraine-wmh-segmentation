@@ -130,41 +130,65 @@
 
         <!-- Inference Parameters -->
         <div class="space-y-2 pt-0.5">
-          <div>
+          <div class="param-row">
             <div class="flex items-center justify-between text-xs mb-1">
-              <label for="prob-threshold" class="text-zinc-400">Prob. Threshold</label>
+              <div class="flex items-center gap-1.5">
+                <label for="prob-threshold" class="text-zinc-400">Prob. Threshold</label>
+                <button type="button" class="help-tip-trigger" aria-label="About Probability Threshold">?</button>
+                <div class="help-tip-popover" role="tooltip">
+                  <strong>Sensitivity vs. specificity trade-off.</strong> Default <code class="font-mono">0.45</code> is calibrated on MICCAI 2017. Lower to <code class="font-mono">0.30–0.35</code> to catch faint punctate migraine lesions, then uncheck false positives via QC. Raise to <code class="font-mono">0.55–0.65</code> to suppress subtle noise.
+                </div>
+              </div>
               <span id="prob-threshold-val" class="font-mono text-[11px] text-zinc-200">0.45</span>
             </div>
             <input id="prob-threshold" type="range" min="0.05" max="0.95" step="0.05" value="0.45" class="pacs-slider" />
           </div>
 
-          <div>
+          <div class="param-row">
             <div class="flex items-center justify-between text-xs mb-1">
-              <label for="min-voxels" class="text-zinc-400">Min Lesion Size</label>
+              <div class="flex items-center gap-1.5">
+                <label for="min-voxels" class="text-zinc-400">Min Lesion Size</label>
+                <button type="button" class="help-tip-trigger" aria-label="About Minimum Lesion Size">?</button>
+                <div class="help-tip-popover" role="tooltip">
+                  <strong>Noise filtering vs. tiny punctate retention.</strong> Removes 3D connected clusters smaller than this voxel count. Default <code class="font-mono">3 vx</code> filters isolated specks while preserving high-confidence ~3 mm³ punctate lesions on thick-slice scans.
+                </div>
+              </div>
               <span class="font-mono text-[11px] text-zinc-200"><span id="min-voxels-val">3</span> vx</span>
             </div>
             <input id="min-voxels" type="range" min="1" max="50" step="1" value="3" class="pacs-slider" />
           </div>
 
           <!-- Compact Skull-Stripping Toggle -->
-          <label class="flex items-center justify-between pt-1 cursor-pointer select-none">
-            <span class="text-xs text-zinc-300">Skull-Stripping · <span class="font-mono text-[11px] text-zinc-400">HD-BET</span></span>
-            <span class="relative inline-flex items-center">
+          <div class="param-row flex items-center justify-between pt-1">
+            <div class="flex items-center gap-1.5">
+              <label for="skull-strip-toggle" class="text-xs text-zinc-300 cursor-pointer select-none">Skull-Stripping · <span class="font-mono text-[11px] text-zinc-400">HD-BET</span></label>
+              <button type="button" class="help-tip-trigger" aria-label="About Skull-Stripping">?</button>
+              <div class="help-tip-popover" role="tooltip">
+                <strong>Enable</strong> for raw hospital T2-FLAIR scans containing bright skull or scalp fat. <strong>Disable</strong> for already skull-stripped research volumes. Falls back to morphological brain masking if HD-BET is not installed.
+              </div>
+            </div>
+            <label for="skull-strip-toggle" class="relative inline-flex items-center cursor-pointer select-none">
               <input id="skull-strip-toggle" type="checkbox" class="sr-only peer" />
               <span class="w-8 h-4 bg-[#18181b] border border-[#27272a] rounded-full peer peer-checked:bg-[#06b6d4]/30 peer-checked:border-[#06b6d4]/60 transition-colors"></span>
               <span class="absolute left-0.5 top-0.5 w-3 h-3 bg-zinc-400 rounded-full transition-transform peer-checked:translate-x-4 peer-checked:bg-[#22d3ee]"></span>
-            </span>
-          </label>
+            </label>
+          </div>
 
           <!-- Compact TTA Toggle -->
-          <label class="flex items-center justify-between pt-1 cursor-pointer select-none">
-            <span class="text-xs text-zinc-300">Test-Time Aug · <span class="font-mono text-[11px] text-zinc-400">TTA</span></span>
-            <span class="relative inline-flex items-center">
+          <div class="param-row flex items-center justify-between pt-1">
+            <div class="flex items-center gap-1.5">
+              <label for="tta-toggle" class="text-xs text-zinc-300 cursor-pointer select-none">Test-Time Aug · <span class="font-mono text-[11px] text-zinc-400">TTA</span></label>
+              <button type="button" class="help-tip-trigger" aria-label="About Test-Time Augmentation">?</button>
+              <div class="help-tip-popover" role="tooltip">
+                <strong>Sagittal-flip ensemble averaging.</strong> Runs 3D inference on both the original and left–right mirrored volume, then averages probabilities for smoother lesion boundaries and lower HD95 at ~2× runtime.
+              </div>
+            </div>
+            <label for="tta-toggle" class="relative inline-flex items-center cursor-pointer select-none">
               <input id="tta-toggle" type="checkbox" class="sr-only peer" />
               <span class="w-8 h-4 bg-[#18181b] border border-[#27272a] rounded-full peer peer-checked:bg-[#06b6d4]/30 peer-checked:border-[#06b6d4]/60 transition-colors"></span>
               <span class="absolute left-0.5 top-0.5 w-3 h-3 bg-zinc-400 rounded-full transition-transform peer-checked:translate-x-4 peer-checked:bg-[#22d3ee]"></span>
-            </span>
-          </label>
+            </label>
+          </div>
         </div>
 
         <!-- Primary Action CTA -->
@@ -177,7 +201,7 @@
           <span id="analyze-btn-text">Run Segmentation</span>
         </button>
 
-        <!-- Single-Job Status -->
+        <!-- Single-Job Status & Pipeline Transparency -->
         <div id="job-status-box" class="hidden rounded-md bg-[#09090b] border border-[#27272a] px-2.5 py-2 text-[11px] space-y-1">
           <div class="flex items-center justify-between">
             <span id="job-id-label" class="font-mono text-zinc-500">Job —</span>
@@ -186,6 +210,17 @@
               <span id="job-status-pill" class="px-1.5 py-0.5 rounded font-mono uppercase text-[10px] bg-[#18181b] text-zinc-300">queued</span>
             </div>
           </div>
+          <div class="pipeline-track" aria-hidden="true">
+            <div id="pipeline-progress-bar" class="pipeline-bar" style="width: 0%"></div>
+          </div>
+          <div id="pipeline-steps" class="pipeline-steps" aria-label="Segmentation pipeline progress">
+            <div class="pipeline-step" data-stage="ingestion"><span class="pipeline-step-dot"></span><span>Ingest</span></div>
+            <div class="pipeline-step" data-stage="brain_mask"><span class="pipeline-step-dot"></span><span>Brain</span></div>
+            <div class="pipeline-step" data-stage="inference"><span class="pipeline-step-dot"></span><span>3D AI</span></div>
+            <div class="pipeline-step" data-stage="morphometry"><span class="pipeline-step-dot"></span><span>Morpho</span></div>
+            <div class="pipeline-step" data-stage="report"><span class="pipeline-step-dot"></span><span>PDF</span></div>
+          </div>
+          <p id="pipeline-stage-text" class="pipeline-stage-label hidden"></p>
           <p id="job-error-msg" class="text-rose-400 text-[11px] leading-snug hidden"></p>
         </div>
 
@@ -381,6 +416,10 @@
         </button>
 
         <div id="inventory-panel-body" class="hidden border-t border-[#27272a] max-h-[420px] overflow-y-auto">
+          <div class="qc-hint-banner">
+            <span class="qc-hint-badge">Interactive QC</span>
+            <span>Click any row to jump the 3D crosshair to that lesion. Uncheck <strong>QC</strong> to exclude false positives — the 3D overlay, volumetric metrics, NIfTI mask, JSON, and PDF report recompute automatically.</span>
+          </div>
           <table class="w-full text-left text-xs">
             <thead class="bg-[#09090b] text-zinc-500 uppercase tracking-wider text-[10px] sticky top-0 z-10 border-b border-[#27272a]">
               <tr>
@@ -409,6 +448,6 @@
 
   </main>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

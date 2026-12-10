@@ -353,6 +353,9 @@ def _run_analysis_job(
     base_state = {
         "job_id": job_id,
         "status": "processing",
+        "stage": "ingestion",
+        "stage_label": "Loading & validating T2-FLAIR volume",
+        "progress_pct": 10,
         "error": None,
         "result": None,
         "input_path": str(input_path),
@@ -369,6 +372,12 @@ def _run_analysis_job(
     }
     _save_job_state(job_id, base_state)
 
+    def _on_progress(stage: str, label: str, pct: int) -> None:
+        base_state["stage"] = stage
+        base_state["stage_label"] = label
+        base_state["progress_pct"] = int(pct)
+        _save_job_state(job_id, {**base_state})
+
     try:
         engine = get_engine()
         if engine is None or not engine.model_loaded:
@@ -383,9 +392,11 @@ def _run_analysis_job(
             output_labels_path=labels_path,
             output_brain_mask_path=brain_mask_path,
             tta=bool(tta),
+            progress_callback=_on_progress,
         )
         base_result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
+        _on_progress("report", "Generating multiplanar PDF report", 92)
         generate_pdf_report(
             job_id=job_id,
             input_path=input_path,
@@ -405,6 +416,9 @@ def _run_analysis_job(
             {
                 **base_state,
                 "status": "completed",
+                "stage": "completed",
+                "stage_label": "Analysis complete",
+                "progress_pct": 100,
                 "error": None,
                 "result": result,
             },
@@ -416,6 +430,8 @@ def _run_analysis_job(
             {
                 **base_state,
                 "status": "failed",
+                "stage": "failed",
+                "stage_label": "Analysis failed",
                 "error": str(exc),
                 "result": None,
             },
@@ -602,6 +618,9 @@ def _create_queued_job(
     state = {
         "job_id": job_id,
         "status": "queued",
+        "stage": "queued",
+        "stage_label": "Queued for 3D segmentation",
+        "progress_pct": 5,
         "error": None,
         "result": None,
         "input_path": str(input_path),
@@ -730,13 +749,17 @@ async def analyze(
 
 @app.get("/api/v1/jobs/{job_id}", response_model=JobStatusResponse)
 async def get_job_status(job_id: str) -> JobStatusResponse:
-    """Return current status and quantitative results for a segmentation job."""
+    """Return current status, pipeline stage, and quantitative results for a segmentation job."""
     state = _load_job_state(job_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     return JobStatusResponse(
         job_id=state["job_id"],
         status=state["status"],
+        stage=state.get("stage"),
+        stage_label=state.get("stage_label"),
+        progress_pct=state.get("progress_pct"),
+        original_filename=state.get("original_filename"),
         error=state.get("error"),
         result=state.get("result"),
     )
@@ -783,7 +806,7 @@ def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusR
             output_pdf_path=pdf_path,
             params={
                 "filename": state.get("original_filename", input_path.name),
-                "prob_threshold": state.get("prob_threshold", 0.5),
+                "prob_threshold": state.get("prob_threshold", 0.45),
                 "min_lesion_voxels": state.get("min_lesion_voxels", 3),
                 "skull_strip": state.get("skull_strip", False),
                 "tta": state.get("tta", False),
@@ -796,6 +819,10 @@ def filter_job_lesions(job_id: str, payload: FilterLesionsRequest) -> JobStatusR
     return JobStatusResponse(
         job_id=job_id,
         status=updated_state["status"],
+        stage=updated_state.get("stage"),
+        stage_label=updated_state.get("stage_label"),
+        progress_pct=updated_state.get("progress_pct"),
+        original_filename=updated_state.get("original_filename"),
         error=updated_state.get("error"),
         result=filtered_result,
     )
@@ -986,6 +1013,13 @@ async def get_batch_status(batch_id: str) -> BatchStatusResponse:
     return _build_batch_response(batch_state)
 
 
+def _csv_safe(val: Any) -> Any:
+    """Neutralize spreadsheet formula-injection prefixes on untrusted string fields."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
 @app.get("/api/v1/batch/{batch_id}/export.csv")
 async def export_batch_csv(batch_id: str) -> Response:
     """Export a BIDS-ready cohort statistical CSV with FAIR provenance columns."""
@@ -1033,9 +1067,9 @@ async def export_batch_csv(batch_id: str) -> Response:
 
         writer.writerow(
             [
-                entry["subject_id"],
+                _csv_safe(entry["subject_id"]),
                 entry["job_id"],
-                entry["filename"],
+                _csv_safe(entry["filename"]),
                 status,
                 s.get("brain_volume_ml", ""),
                 s.get("total_volume_ml", ""),

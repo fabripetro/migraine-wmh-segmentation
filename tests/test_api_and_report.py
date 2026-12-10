@@ -118,6 +118,9 @@ class ApiAndFrontendTests(unittest.TestCase):
             job_id = res_post.json()["job_id"]
             job_data = client.get(f"/api/v1/jobs/{job_id}").json()
             self.assertEqual(job_data["status"], "completed")
+            self.assertEqual(job_data["stage"], "completed")
+            self.assertEqual(job_data["progress_pct"], 100)
+            self.assertEqual(job_data["original_filename"], "oblique_las.nii")
             self.assertTrue(job_data["result"]["provenance"]["tta"])
             lesions = job_data["result"]["lesions"]
             self.assertEqual(len(lesions), 3)
@@ -256,8 +259,23 @@ class ApiAndFrontendTests(unittest.TestCase):
             self.assertIn(token, app_js)
         self.assertIn("nameSpan.textContent = String(item.subject_id", app_js)
         self.assertNotIn("btn.innerHTML", app_js)
-        for token in ("openJobFromUrl", "syncJobUrl", "searchParams.set(\"job\""):
+        for token in ("openJobFromUrl", "syncJobUrl", "searchParams.set(\"job\"", "renderPipelineProgress", "resetResultsUI", "getAnalyzeButtonLabel"):
             self.assertIn(token, app_js)
+
+        index_html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        for token in ("help-tip-trigger", "pipeline-steps", "qc-hint-banner"):
+            self.assertIn(token, index_html)
+
+        self.assertEqual(api_main._csv_safe("=SUM(A1:A2)"), "'=SUM(A1:A2)")
+        self.assertEqual(api_main._csv_safe("sub-01"), "sub-01")
+
+        from src.download_weights import compute_sha256, verify_checkpoint
+
+        dummy_ckpt = self._tmp_path / "dummy_weights.pth"
+        dummy_ckpt.write_bytes(b"neurowmh-test-weights")
+        digest = compute_sha256(dummy_ckpt)
+        self.assertTrue(verify_checkpoint(dummy_ckpt, digest))
+        self.assertFalse(verify_checkpoint(dummy_ckpt, "0" * 64))
 
     def test_frontend_is_fully_offline(self) -> None:
         import re
